@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LANBridge</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 左侧边栏 (260px) -->
+    <aside class="sidebar">
+      <div class="local-card">
+        <div class="local-card-top">
+          <div class="brand-badge">
+            <span class="brand-dot"></span>
+            <span>LANBridge</span>
+          </div>
+          <button id="theme-toggle" class="icon-btn" title="切换浅色/深色主题" aria-label="切换主题">🌓</button>
+        </div>
+        <div class="local-device">
+          <div id="local-os-icon" class="os-avatar">💻</div>
+          <div class="local-meta">
+            <div id="local-name" class="local-name">加载中...</div>
+            <div id="local-addr" class="local-addr">0.0.0.0:53317</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="peers-header">
+        <span>局域网在线设备</span>
+        <span id="peer-count" class="count-pill">0</span>
+      </div>
+
+      <div id="peer-list" class="peer-list">
+        <div class="empty-peers">正在扫描局域网设备...</div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="btn-manual-ip" class="btn btn-secondary btn-block">手动连接 IP</button>
+        <button id="btn-settings" class="btn btn-ghost btn-block">设置</button>
+      </div>
+    </aside>
+
+    <!-- 右侧主工作区 -->
+    <main class="workspace">
+      <header class="target-bar">
+        <div class="target-indicator">
+          <span class="target-label">目标设备：</span>
+          <span id="target-display" class="target-value target-none">尚未选择目标设备（请在左侧点击设备）</span>
+        </div>
+      </header>
+
+      <!-- 文件选择与拖拽区 -->
+      <section class="send-section">
+        <div id="drop-zone" class="drop-zone">
+          <div class="drop-icon">📂</div>
+          <div class="drop-title">将文件或文件夹拖拽到此处</div>
+          <div class="drop-subtitle">支持大文件流式分片传输与断点续传，支持多文件与整个文件夹</div>
+          <div class="drop-actions">
+            <button id="btn-select-files" class="btn btn-primary">选择文件</button>
+            <button id="btn-select-folder" class="btn btn-secondary">选择文件夹</button>
+          </div>
+        </div>
+
+        <div id="pending-panel" class="pending-panel hidden">
+          <div class="pending-header">
+            <span id="pending-summary">待发送清单 (0 项)</span>
+            <div class="pending-header-actions">
+              <button id="btn-clear-pending" class="btn btn-text">清空</button>
+              <button id="btn-start-send" class="btn btn-primary">开始发送</button>
+            </div>
+          </div>
+          <ul id="pending-list" class="pending-list"></ul>
+        </div>
+      </section>
+
+      <!-- 传输任务列表 -->
+      <section class="tasks-section">
+        <div class="section-title">传输任务</div>
+        <div id="task-list" class="task-list">
+          <div class="empty-tasks">暂无传输任务</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 传入文件确认弹窗 -->
+  <div id="modal-incoming" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>收到文件传输请求</h3>
+      </div>
+      <div class="modal-body">
+        <div class="info-row">
+          <span class="info-label">发送方</span>
+          <span id="inc-sender" class="info-val">-</span>
+        </div>
+        <div class="info-row">
+          <span class="info-label">文件数量 / 总大小</span>
+          <span id="inc-stats" class="info-val">-</span>
+        </div>
+        <div class="info-row">
+          <span class="info-label">证书 SHA-256 指纹</span>
+          <span id="inc-fp" class="info-val mono">-</span>
+        </div>
+        <div class="inc-files-box">
+          <ul id="inc-files-list"></ul>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-inc-reject" class="btn btn-danger-outline">拒绝</button>
+        <button id="btn-inc-accept" class="btn btn-primary">接收</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 手动连接 IP 弹窗 -->
+  <div id="modal-manual" class="modal-backdrop hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3>手动连接 IP</h3>
+      </div>
+      <div class="modal-body">
+        <label class="field-label" for="manual-ip-input">目标地址 (IP:端口)</label>
+        <input id="manual-ip-input" class="input" type="text" placeholder="例如 192.168.1.105:53317" />
+      </div>
+      <div class="modal-footer">
+        <button id="btn-manual-cancel" class="btn btn-ghost">取消</button>
+        <button id="btn-manual-confirm" class="btn btn-primary">添加并选中</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 设置弹窗 -->
+  <div id="modal-settings" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>应用设置</h3>
+      </div>
+      <div class="modal-body settings-form">
+        <div class="field">
+          <label class="field-label" for="cfg-device-name">本机设备名称</label>
+          <input id="cfg-device-name" class="input" type="text" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="cfg-save-dir">默认保存目录</label>
+          <div class="input-group">
+            <input id="cfg-save-dir" class="input" type="text" readonly />
+            <button id="btn-browse-savedir" class="btn btn-secondary">浏览</button>
+          </div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="cfg-speed-limit">发送限速上限 (MB/s，0 表示不限速)</label>
+          <input id="cfg-speed-limit" class="input" type="number" min="0" step="1" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="cfg-iface">绑定物理网卡</label>
+          <select id="cfg-iface" class="input">
+            <option value="">自动筛选物理网卡</option>
+          </select>
+        </div>
+        <div class="field field-switch">
+          <label class="field-label" for="cfg-auto-accept">自动接收（免弹窗确认）</label>
+          <input id="cfg-auto-accept" type="checkbox" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-settings-cancel" class="btn btn-ghost">取消</button>
+        <button id="btn-settings-save" class="btn btn-primary">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast 轻提示容器 -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

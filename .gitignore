@@ -1,0 +1,31 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Build outputs & release binaries
+/dist/
+lanbridge_gui/build/bin/
+lanbridge_gui/build/windows/installer/tmp/
+*.exe
+*.dll
+*.so
+*.dylib
+*.app/
+
+# Wails auto-generated JS/TS bindings
+lanbridge_gui/frontend/dist/wailsjs/
+
+# Go test / coverage / local env
+*.test
+*.out
+coverage.*
+.env
+.env.local
+
+# Node (if used in future)
+node_modules/
