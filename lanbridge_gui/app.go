@@ -21,6 +21,8 @@ import (
 	"lanbridge/internal/discovery"
 	"lanbridge/internal/notify"
 	"lanbridge/internal/transfer"
+	"lanbridge/internal/updater"
+	"lanbridge/internal/version"
 )
 
 const (
@@ -38,6 +40,7 @@ type LocalInfo struct {
 	Fingerprint string `json:"fingerprint"`
 	HasGroup    bool   `json:"has_group"`
 	GroupHash   string `json:"group_hash"`
+	Version     string `json:"version"`
 }
 
 // RefreshResult returns updated local node info and freshly discovered peers.
@@ -77,10 +80,11 @@ type App struct {
 	inviteExpiresAt time.Time
 	inviteFailures  int
 	inviteTimer     *time.Timer
-	clipMu          sync.Mutex
-	lastClipText    string
-	clipStopCh      chan struct{}
-	clipStopOnce    sync.Once
+	clipMu           sync.Mutex
+	lastClipText     string
+	clipStopCh       chan struct{}
+	clipStopOnce     sync.Once
+	wailsNotifyReady bool
 }
 
 // NewApp creates an uninitialized App instance.
@@ -91,12 +95,16 @@ func NewApp() *App {
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 
-	// Register native OS file drop handler
-	runtime.OnFileDrop(ctx, func(_ int, _ int, paths []string) {
-		if len(paths) > 0 {
-			runtime.EventsEmit(ctx, "files:dropped", paths)
-		}
-	})
+	if err := runtime.InitializeNotifications(ctx); err == nil {
+		a.wailsNotifyReady = true
+		go func() {
+			_, _ = runtime.RequestNotificationAuthorization(ctx)
+		}()
+		runtime.OnNotificationResponse(ctx, func(_ runtime.NotificationResult) {
+			runtime.WindowUnminimise(ctx)
+			runtime.WindowShow(ctx)
+		})
+	}
 
 	cfgMgr, err := config.NewManager()
 	if err != nil {
@@ -117,7 +125,7 @@ func (a *App) startup(ctx context.Context) {
 	}
 	a.identity = identity
 
-	a.xferMgr = transfer.NewManager(&wailsEventSink{ctx: ctx})
+	a.xferMgr = transfer.NewManager(&wailsEventSink{ctx: ctx, notifyFn: a.sendSystemNotification})
 	if history, err := transfer.NewHistoryStore(cfgMgr.Dir()); err == nil {
 		a.history = history
 		a.xferMgr.SetHistory(history)
@@ -167,6 +175,9 @@ func (a *App) startup(ctx context.Context) {
 }
 
 func (a *App) shutdown(_ context.Context) {
+	if a.wailsNotifyReady && a.ctx != nil {
+		runtime.CleanupNotifications(a.ctx)
+	}
 	a.clipStopOnce.Do(func() {
 		if a.clipStopCh != nil {
 			close(a.clipStopCh)
@@ -464,7 +475,85 @@ func (a *App) GetLocalInfo() LocalInfo {
 		Fingerprint: fp,
 		HasGroup:    gh != "",
 		GroupHash:   gh,
+		Version:     version.Version,
 	}
+}
+
+// GetAppVersion returns the current semantic application version.
+func (a *App) GetAppVersion() string {
+	return version.Version
+}
+
+// CheckForUpdate queries GitHub Releases for a newer version of LANBridge.
+func (a *App) CheckForUpdate() (updater.UpdateInfo, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return updater.CheckLatest(ctx, version.Version, version.Repo)
+}
+
+// DownloadAndInstallUpdate downloads the release asset, applies the platform update,
+// and quits the current instance so the new version can launch.
+func (a *App) DownloadAndInstallUpdate(assetURL, assetName string) error {
+	if strings.TrimSpace(assetURL) == "" {
+		return fmt.Errorf("当前平台暂无可用的自动更新包")
+	}
+	emitProgress := func(p updater.UpdateProgress) {
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "update:progress", p)
+		}
+	}
+
+	emitProgress(updater.UpdateProgress{
+		Stage:   "downloading",
+		Percent: 0,
+		Message: "正在下载更新包...",
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	downloadedPath, err := updater.DownloadAsset(ctx, assetURL, assetName, func(downloaded, total int64) {
+		pct := 0
+		if total > 0 {
+			pct = int((downloaded * 100) / total)
+			if pct > 100 {
+				pct = 100
+			}
+		}
+		emitProgress(updater.UpdateProgress{
+			Stage:      "downloading",
+			Percent:    pct,
+			Downloaded: downloaded,
+			Total:      total,
+			Message:    fmt.Sprintf("正在下载更新包 (%d%%)...", pct),
+		})
+	})
+	if err != nil {
+		return err
+	}
+
+	emitProgress(updater.UpdateProgress{
+		Stage:   "installing",
+		Percent: 100,
+		Message: "下载完成，正在安装并重启...",
+	})
+
+	if err := updater.ApplyUpdate(downloadedPath); err != nil {
+		return err
+	}
+
+	emitProgress(updater.UpdateProgress{
+		Stage:   "restarting",
+		Percent: 100,
+		Message: "即将重启应用...",
+	})
+
+	time.AfterFunc(400*time.Millisecond, func() {
+		if a.ctx != nil {
+			runtime.Quit(a.ctx)
+		}
+	})
+	return nil
 }
 
 // GetPeers returns the currently discovered LAN peers.
@@ -742,10 +831,28 @@ func (a *App) onClipboardReceived(entry transfer.ClipboardEntry) {
 
 	preview := truncateClipboardPreview(entry.Text, 60)
 	if entry.AutoCopied {
-		notify.Send("已同步剪贴板", fmt.Sprintf("来自 %s：%s", entry.SenderName, preview))
+		a.sendSystemNotification("LANBridge · 已同步剪贴板", fmt.Sprintf("来自 %s：%s", entry.SenderName, preview))
 	} else {
-		notify.Send("收到文本/链接", fmt.Sprintf("来自 %s：%s", entry.SenderName, preview))
+		a.sendSystemNotification("LANBridge · 收到文本/链接", fmt.Sprintf("来自 %s：%s", entry.SenderName, preview))
 	}
+}
+
+func (a *App) sendSystemNotification(title, body string) {
+	ctx := a.ctx
+	ready := a.wailsNotifyReady
+	go func() {
+		if ready && ctx != nil {
+			err := runtime.SendNotification(ctx, runtime.NotificationOptions{
+				ID:    uuid.NewString(),
+				Title: title,
+				Body:  body,
+			})
+			if err == nil {
+				return
+			}
+		}
+		notify.Send(title, body)
+	}()
 }
 
 func (a *App) clipboardWatchLoop() {
@@ -811,27 +918,40 @@ func truncateClipboardPreview(s string, maxRunes int) string {
 
 // OpenSaveFolder opens the OS file manager at the saved file's directory.
 func (a *App) OpenSaveFolder(filePath string) error {
-	target := filePath
-	if target == "" && a.cfgMgr != nil {
+	target := strings.TrimSpace(filePath)
+	if target != "" {
+		info, err := os.Stat(target)
+		if err != nil {
+			return fmt.Errorf("文件无法找到（可能已被删除或移动）：\n%s", target)
+		}
+		dir := target
+		if !info.IsDir() {
+			dir = filepath.Dir(target)
+		}
+		return openOSPath(target, dir)
+	}
+
+	if a.cfgMgr != nil {
 		target = a.cfgMgr.Get().SaveDir
 	}
 	if target == "" {
-		return fmt.Errorf("invalid path")
+		return fmt.Errorf("无法找到保存目录")
 	}
-
-	dir := target
-	if info, err := os.Stat(target); err == nil && !info.IsDir() {
-		dir = filepath.Dir(target)
+	if _, err := os.Stat(target); err != nil {
+		return fmt.Errorf("目录无法找到（可能已被删除或移动）：\n%s", target)
 	}
+	return openOSPath(target, target)
+}
 
+func openOSPath(target, dir string) error {
 	switch goruntime.GOOS {
 	case "windows":
-		if _, err := os.Stat(target); err == nil {
+		if _, err := os.Stat(target); err == nil && target != dir {
 			return exec.Command("explorer", "/select,", target).Start()
 		}
 		return exec.Command("explorer", dir).Start()
 	case "darwin":
-		if _, err := os.Stat(target); err == nil {
+		if _, err := os.Stat(target); err == nil && target != dir {
 			return exec.Command("open", "-R", target).Start()
 		}
 		return exec.Command("open", dir).Start()
@@ -841,22 +961,50 @@ func (a *App) OpenSaveFolder(filePath string) error {
 }
 
 type wailsEventSink struct {
-	ctx context.Context
+	ctx      context.Context
+	notifyFn func(title, body string)
 }
 
 func (s *wailsEventSink) OnIncoming(ev transfer.IncomingTransferEvent) {
 	runtime.EventsEmit(s.ctx, "transfer:incoming", ev)
-	title := "收到文件传输请求"
+	title := "LANBridge · 收到文件传输请求"
 	if ev.AutoAccepted {
-		title = "正在自动接收文件"
+		title = "LANBridge · 正在自动接收文件"
 	}
-	notify.Send(title, fmt.Sprintf("来自 %s · %d 个文件 (%s)", ev.SenderName, ev.FileCount, formatNotifyBytes(ev.TotalSize)))
+	fileDesc := fmt.Sprintf("%d 个文件", ev.FileCount)
+	if len(ev.Files) > 0 {
+		firstName := filepath.Base(ev.Files[0].RelativePath)
+		if ev.FileCount == 1 {
+			fileDesc = firstName
+		} else {
+			fileDesc = fmt.Sprintf("%s 等 %d 个文件", firstName, ev.FileCount)
+		}
+	}
+	body := fmt.Sprintf("来自 %s · %s (%s)", ev.SenderName, fileDesc, formatNotifyBytes(ev.TotalSize))
+	if s.notifyFn != nil {
+		s.notifyFn(title, body)
+	} else {
+		notify.Send(title, body)
+	}
 }
 
 func (s *wailsEventSink) OnProgress(ev transfer.ProgressEvent) {
 	runtime.EventsEmit(s.ctx, "transfer:progress", ev)
 	if ev.Direction == transfer.DirectionReceive && ev.Status == transfer.StatusCompleted {
-		notify.Send("文件接收完成", fmt.Sprintf("已接收来自 %s 的 %d 个文件 (%s)", ev.SenderName, ev.FileCount, formatNotifyBytes(ev.TotalBytes)))
+		fileDesc := fmt.Sprintf("%d 个文件", ev.FileCount)
+		if ev.FileName != "" {
+			if ev.FileCount <= 1 {
+				fileDesc = ev.FileName
+			} else {
+				fileDesc = fmt.Sprintf("%s 等 %d 个文件", ev.FileName, ev.FileCount)
+			}
+		}
+		body := fmt.Sprintf("已接收来自 %s 的 %s (%s)", ev.SenderName, fileDesc, formatNotifyBytes(ev.TotalBytes))
+		if s.notifyFn != nil {
+			s.notifyFn("LANBridge · 文件接收完成", body)
+		} else {
+			notify.Send("LANBridge · 文件接收完成", body)
+		}
 	}
 }
 

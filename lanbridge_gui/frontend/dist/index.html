@@ -47,6 +47,7 @@
       <div class="sidebar-footer">
         <button id="btn-manual-ip" class="btn btn-secondary btn-block">手动连接 IP</button>
         <button id="btn-settings" class="btn btn-ghost btn-block">设置</button>
+        <button id="app-version" class="app-version-btn" type="button" title="点击检查更新">v1.0.2</button>
       </div>
     </aside>
 
@@ -233,10 +234,47 @@
           </div>
           <div class="field-hint">开启后，复制文本会自动同步到「我的分组」其他在线设备；仅同分组发来的内容会自动写入本机剪贴板</div>
         </div>
+        <div class="field">
+          <label class="field-label">版本与更新</label>
+          <div class="update-row">
+            <span id="cfg-current-version" class="update-cur-ver">当前版本：v1.0.2</span>
+            <button id="btn-check-update" type="button" class="btn btn-secondary btn-sm">检查更新</button>
+          </div>
+          <div id="update-status-text" class="field-hint"></div>
+          <div id="update-available-box" class="update-box hidden">
+            <div id="update-latest-title" class="update-latest-title"></div>
+            <pre id="update-notes" class="update-notes"></pre>
+            <div id="update-progress-wrap" class="hidden">
+              <div class="progress-track">
+                <div id="update-progress-fill" class="progress-fill" style="width: 0%"></div>
+              </div>
+              <div id="update-progress-text" class="field-hint"></div>
+            </div>
+            <div class="update-actions">
+              <button id="btn-open-release" type="button" class="btn btn-ghost btn-sm">查看发布页</button>
+              <button id="btn-install-update" type="button" class="btn btn-primary btn-sm">立即自动更新</button>
+            </div>
+          </div>
+        </div>
       </div>
       <div class="modal-footer">
         <button id="btn-settings-cancel" class="btn btn-ghost">取消</button>
         <button id="btn-settings-save" class="btn btn-primary">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 提示弹窗 -->
+  <div id="modal-alert" class="modal-backdrop hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3 id="alert-title">提示</h3>
+      </div>
+      <div class="modal-body">
+        <div id="alert-message" class="alert-message"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-alert-ok" class="btn btn-primary" type="button">我知道了</button>
       </div>
     </div>
   </div>

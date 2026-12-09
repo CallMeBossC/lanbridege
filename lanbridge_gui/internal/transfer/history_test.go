@@ -2,8 +2,11 @@ package transfer
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
+
+	"lanbridge/internal/config"
 )
 
 func TestHistoryStorePersistenceAndLimit(t *testing.T) {
@@ -131,5 +134,21 @@ func TestManagerRecordsTerminalHistoryOnce(t *testing.T) {
 	}
 	if len(sink.historyUpdates) != 2 {
 		t.Fatalf("expected 2 OnHistoryUpdated callbacks, got %d", len(sink.historyUpdates))
+	}
+}
+
+func TestClientSendFilesMissingFileError(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfgMgr, err := config.NewManagerInDir(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewManagerInDir failed: %v", err)
+	}
+	mgr := NewManager(&recordingEventSink{})
+	defer mgr.Stop()
+
+	client := NewClient(mgr, cfgMgr, nil, nil)
+	_, err = client.SendFiles("192.168.1.50:53317", []string{"/nonexistent/path/missing-file.txt"})
+	if err == nil || !strings.Contains(err.Error(), "文件无法找到") {
+		t.Fatalf("expected missing file error, got %v", err)
 	}
 }

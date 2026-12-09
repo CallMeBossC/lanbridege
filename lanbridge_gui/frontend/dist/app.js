@@ -11,6 +11,8 @@
     inviteExpiresAt: 0,
     onlyMine: false,
     isRefreshing: false,
+    latestUpdate: null,
+    isUpdating: false,
     selectedPeerId: "",
     selectedPeerAddr: "",
     selectedPeerName: "",
@@ -83,6 +85,22 @@
     cfgIface: document.getElementById("cfg-iface"),
     cfgAutoAccept: document.getElementById("cfg-auto-accept"),
     cfgAutoSyncClipboard: document.getElementById("cfg-auto-sync-clipboard"),
+    appVersionBtn: document.getElementById("app-version"),
+    cfgCurrentVersion: document.getElementById("cfg-current-version"),
+    btnCheckUpdate: document.getElementById("btn-check-update"),
+    updateStatusText: document.getElementById("update-status-text"),
+    updateAvailableBox: document.getElementById("update-available-box"),
+    updateLatestTitle: document.getElementById("update-latest-title"),
+    updateNotes: document.getElementById("update-notes"),
+    updateProgressWrap: document.getElementById("update-progress-wrap"),
+    updateProgressFill: document.getElementById("update-progress-fill"),
+    updateProgressText: document.getElementById("update-progress-text"),
+    btnOpenRelease: document.getElementById("btn-open-release"),
+    btnInstallUpdate: document.getElementById("btn-install-update"),
+    modalAlert: document.getElementById("modal-alert"),
+    alertTitle: document.getElementById("alert-title"),
+    alertMessage: document.getElementById("alert-message"),
+    btnAlertOk: document.getElementById("btn-alert-ok"),
   };
 
   function osIcon(os) {
@@ -161,6 +179,21 @@
     }, 3600);
   }
 
+  function showAlertModal(title, message) {
+    if (!els.modalAlert) {
+      showToast(message, "error");
+      return;
+    }
+    els.alertTitle.textContent = title || "提示";
+    els.alertMessage.textContent = message || "";
+    els.modalAlert.classList.remove("hidden");
+  }
+
+  function isMissingFileError(err) {
+    const s = String(err || "").toLowerCase();
+    return s.includes("无法找到") || s.includes("已被删除") || s.includes("no such file") || s.includes("cannot find");
+  }
+
   function formatInviteCountdown(expiresAtSec) {
     if (!expiresAtSec || expiresAtSec <= 0) return "";
     const rem = expiresAtSec - Math.floor(Date.now() / 1000);
@@ -213,6 +246,10 @@
     els.localOsIcon.textContent = osIcon(info.os);
     els.localName.textContent = info.device_name || "本机";
     els.localAddr.textContent = `${info.ip}:${info.port}`;
+    if (info.version) {
+      if (els.appVersionBtn) els.appVersionBtn.textContent = `v${info.version}`;
+      if (els.cfgCurrentVersion) els.cfgCurrentVersion.textContent = `当前版本：v${info.version}`;
+    }
     state.hasGroup = Boolean(info.has_group);
     state.groupHash = info.group_hash || "";
     renderLocalGroupBadge();
@@ -538,7 +575,11 @@
             await app.RetryTransfer(t.session_id);
             showToast("已重新发起发送", "info");
           } catch (e) {
-            showToast("重发失败: " + e, "error");
+            if (isMissingFileError(e)) {
+              showAlertModal("无法找到文件", String(e));
+            } else {
+              showToast("重发失败: " + e, "error");
+            }
           } finally {
             retryBtn.disabled = false;
           }
@@ -552,7 +593,11 @@
           try {
             await app.OpenSaveFolder(t.save_path || "");
           } catch (e) {
-            showToast("无法打开文件夹: " + e, "error");
+            if (isMissingFileError(e)) {
+              showAlertModal("无法找到文件", String(e));
+            } else {
+              showToast("无法打开文件夹: " + e, "error");
+            }
           }
         });
         actions.appendChild(openBtn);
@@ -673,7 +718,11 @@
           try {
             await app.OpenSaveFolder(log.save_path || "");
           } catch (e) {
-            showToast("无法打开文件夹: " + e, "error");
+            if (isMissingFileError(e)) {
+              showAlertModal("无法找到文件", String(e));
+            } else {
+              showToast("无法打开文件夹: " + e, "error");
+            }
           }
         });
         card.querySelector(".log-actions").appendChild(openBtn);
@@ -689,7 +738,11 @@
             switchTasksTab("tasks");
             showToast("已重新发起发送", "info");
           } catch (e) {
-            showToast("重发失败: " + e, "error");
+            if (isMissingFileError(e)) {
+              showAlertModal("无法找到文件", String(e));
+            } else {
+              showToast("重发失败: " + e, "error");
+            }
           } finally {
             retryBtn.disabled = false;
           }
@@ -951,7 +1004,11 @@
       renderPending();
       showToast("已发起传输请求", "info");
     } catch (e) {
-      showToast("发送失败: " + e, "error");
+      if (isMissingFileError(e)) {
+        showAlertModal("无法找到文件", String(e));
+      } else {
+        showToast("发送失败: " + e, "error");
+      }
     }
   });
 
@@ -1022,6 +1079,79 @@
   }
 
   document.getElementById("btn-settings").addEventListener("click", openSettingsModal);
+  els.appVersionBtn?.addEventListener("click", async () => {
+    await openSettingsModal();
+    checkForUpdateUI();
+  });
+
+  async function checkForUpdateUI() {
+    if (!app?.CheckForUpdate || state.isUpdating) return;
+    els.btnCheckUpdate.disabled = true;
+    els.btnCheckUpdate.textContent = "检查中...";
+    els.updateStatusText.textContent = "正在检查 GitHub 最新版本...";
+    els.updateAvailableBox.classList.add("hidden");
+    try {
+      const info = await app.CheckForUpdate();
+      state.latestUpdate = info;
+      if (!info.has_update) {
+        els.updateStatusText.textContent = `当前已是最新版本 (v${info.current_version})`;
+        return;
+      }
+      els.updateStatusText.textContent = "";
+      els.updateLatestTitle.textContent = `发现新版本：v${info.latest_version}` + (info.asset_size > 0 ? ` (${formatBytes(info.asset_size)})` : "");
+      els.updateNotes.textContent = info.release_notes || "暂无更新说明";
+      els.updateProgressWrap.classList.add("hidden");
+      els.updateProgressFill.style.width = "0%";
+      els.updateProgressText.textContent = "";
+      els.btnInstallUpdate.disabled = !info.asset_url;
+      els.btnInstallUpdate.textContent = info.asset_url ? "立即自动更新" : "当前平台无自动更新包";
+      els.updateAvailableBox.classList.remove("hidden");
+    } catch (e) {
+      els.updateStatusText.textContent = `检查更新失败: ${e}`;
+    } finally {
+      els.btnCheckUpdate.disabled = false;
+      els.btnCheckUpdate.textContent = "检查更新";
+    }
+  }
+
+  els.btnCheckUpdate?.addEventListener("click", checkForUpdateUI);
+  els.btnOpenRelease?.addEventListener("click", async () => {
+    if (state.latestUpdate?.release_url && app?.OpenURL) {
+      try {
+        await app.OpenURL(state.latestUpdate.release_url);
+      } catch (e) {
+        showToast("无法打开链接: " + e, "error");
+      }
+    }
+  });
+  els.btnInstallUpdate?.addEventListener("click", async () => {
+    const u = state.latestUpdate;
+    if (!u?.asset_url || state.isUpdating) return;
+    state.isUpdating = true;
+    els.btnInstallUpdate.disabled = true;
+    els.btnCheckUpdate.disabled = true;
+    els.updateProgressWrap.classList.remove("hidden");
+    els.updateProgressFill.style.width = "0%";
+    els.updateProgressText.textContent = "准备下载更新...";
+    try {
+      await app.DownloadAndInstallUpdate(u.asset_url, u.asset_name);
+    } catch (e) {
+      showAlertModal("自动更新失败", String(e));
+      els.updateProgressText.textContent = `更新失败: ${e}`;
+      els.btnInstallUpdate.disabled = false;
+      els.btnCheckUpdate.disabled = false;
+      state.isUpdating = false;
+    }
+  });
+
+  els.btnAlertOk?.addEventListener("click", () => {
+    els.modalAlert.classList.add("hidden");
+  });
+  els.modalAlert?.addEventListener("click", (e) => {
+    if (e.target === els.modalAlert) {
+      els.modalAlert.classList.add("hidden");
+    }
+  });
   if (els.localGroupBadge) {
     els.localGroupBadge.addEventListener("click", openSettingsModal);
   }
@@ -1146,7 +1276,7 @@
     els.modalIncoming.classList.add("hidden");
   });
 
-  // 拖拽视觉反馈（真实路径由 Wails runtime.OnFileDrop -> files:dropped 提供）
+  // 拖拽视觉反馈（真实路径由 Wails runtime.OnFileDrop 提供，兼容 Windows/macOS/Linux）
   els.dropZone.addEventListener("dragover", (e) => {
     e.preventDefault();
     els.dropZone.classList.add("drag-over");
@@ -1158,6 +1288,17 @@
     e.preventDefault();
     els.dropZone.classList.remove("drag-over");
   });
+
+  if (rt?.OnFileDrop) {
+    rt.OnFileDrop(async (_x, _y, paths) => {
+      els.dropZone.classList.remove("drag-over");
+      if (!paths || paths.length === 0) return;
+      if (state.sendMode !== "files") {
+        switchSendMode("files");
+      }
+      await addPendingPaths(paths);
+    }, false);
+  }
 
   // Wails 实时事件监听
   if (rt?.EventsOn) {
@@ -1174,10 +1315,6 @@
       } else {
         refreshLocalInfo();
       }
-    });
-
-    rt.EventsOn("files:dropped", async (paths) => {
-      await addPendingPaths(paths);
     });
 
     rt.EventsOn("transfer:incoming", (ev) => {
@@ -1273,6 +1410,15 @@
       state.inviteExpiresAt = 0;
       renderGroupSettingsUI();
       showToast("加入口令已过 10 分钟有效期（现有分组不受影响）", "info");
+    });
+
+    rt.EventsOn("update:progress", (p) => {
+      if (!p) return;
+      if (els.updateProgressWrap) {
+        els.updateProgressWrap.classList.remove("hidden");
+        els.updateProgressFill.style.width = `${p.percent || 0}%`;
+        els.updateProgressText.textContent = p.message || "";
+      }
     });
   }
 

@@ -64,6 +64,16 @@ func (c *Client) SendFiles(targetAddr string, paths []string) (string, error) {
 		return "", errors.New("未选择任何文件")
 	}
 
+	var missing []string
+	for _, p := range paths {
+		if _, err := os.Stat(p); err != nil {
+			missing = append(missing, p)
+		}
+	}
+	if len(missing) > 0 {
+		return "", fmt.Errorf("文件无法找到（可能已被删除或移动）：\n%s", strings.Join(missing, "\n"))
+	}
+
 	entries, totalBytes, err := collectFiles(paths)
 	if err != nil {
 		return "", err

@@ -7,5 +7,11 @@
   "frontend:build": "",
   "author": {
     "name": "LANBridge Dev"
+  },
+  "info": {
+    "companyName": "LANBridge",
+    "productName": "LANBridge",
+    "productVersion": "1.0.2",
+    "comments": "Cross-platform LAN file & clipboard transfer tool"
   }
 }

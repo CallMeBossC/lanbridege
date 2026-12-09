@@ -385,6 +385,7 @@ html, body {
 }
 
 .drop-zone {
+  --wails-drop-target: drop;
   border: 2px dashed var(--border);
   border-radius: var(--radius);
   background: var(--bg-card);
@@ -393,7 +394,8 @@ html, body {
   transition: border-color 0.2s, background 0.2s;
 }
 
-.drop-zone.drag-over {
+.drop-zone.drag-over,
+.drop-zone.wails-drop-target-active {
   border-color: var(--accent);
   background: var(--accent-soft);
 }
@@ -1159,6 +1161,81 @@ html, body {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* 左下角版本号 & 设置页检查更新 & 提示弹窗 */
+.app-version-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 2px 4px;
+  cursor: pointer;
+  text-align: center;
+  transition: color 0.15s ease;
+}
+
+.app-version-btn:hover {
+  color: var(--accent);
+}
+
+.update-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.update-cur-ver {
+  font-size: 12px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.update-box {
+  background: var(--accent-soft);
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.update-latest-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.update-notes {
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-main);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 96px;
+  overflow-y: auto;
+  background: var(--bg-hover);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.update-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.alert-message {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-main);
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
 }
 
 /* Toast */
