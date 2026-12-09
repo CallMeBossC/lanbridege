@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 
 	"lanbridge/internal/config"
 	lcrypto "lanbridge/internal/crypto"
+	"lanbridge/internal/discovery"
 	"lanbridge/internal/fsutil"
 )
 
@@ -34,14 +36,16 @@ type Client struct {
 	mgr      *Manager
 	cfgMgr   *config.Manager
 	identity *lcrypto.TLSIdentity
+	disc     *discovery.Service
 }
 
 // NewClient creates a P2P transfer client.
-func NewClient(mgr *Manager, cfgMgr *config.Manager, identity *lcrypto.TLSIdentity) *Client {
+func NewClient(mgr *Manager, cfgMgr *config.Manager, identity *lcrypto.TLSIdentity, disc *discovery.Service) *Client {
 	return &Client{
 		mgr:      mgr,
 		cfgMgr:   cfgMgr,
 		identity: identity,
+		disc:     disc,
 	}
 }
 
@@ -84,18 +88,44 @@ func (c *Client) SendFiles(targetAddr string, paths []string) (string, error) {
 		prepareFiles = append(prepareFiles, e.Meta)
 	}
 
+	cfg := c.cfgMgr.Get()
+	receiverName := targetAddr
+	var peerID string
+	if c.disc != nil {
+		for _, p := range c.disc.GetPeers() {
+			if p.Addr == targetAddr {
+				peerID = p.DeviceID
+				if p.DeviceName != "" {
+					receiverName = p.DeviceName
+				}
+				break
+			}
+		}
+	}
+	localIP := "127.0.0.1"
+	if cand, err := discovery.SelectBestInterface(cfg.PreferredIface); err == nil {
+		localIP = cand.IPv4.String()
+	}
+	senderAddr := fmt.Sprintf("%s:%d", localIP, cfg.Port)
+
 	ctx, cancel := context.WithCancel(context.Background())
 	session := &SessionState{
-		ID:         localSessionID,
-		Direction:  DirectionSend,
-		PeerName:   targetAddr,
-		PeerAddr:   targetAddr,
-		Status:     StatusPendingApproval,
-		Files:      filesMap,
-		FileOrder:  fileOrder,
-		TotalBytes: totalBytes,
-		CreatedAt:  time.Now(),
-		UpdatedAt:  time.Now(),
+		ID:           localSessionID,
+		Direction:    DirectionSend,
+		PeerID:       peerID,
+		PeerName:     receiverName,
+		PeerAddr:     targetAddr,
+		SenderName:   cfg.DeviceName,
+		SenderAddr:   senderAddr,
+		ReceiverName: receiverName,
+		ReceiverAddr: targetAddr,
+		SourcePaths:  append([]string(nil), paths...),
+		Status:       StatusPendingApproval,
+		Files:        filesMap,
+		FileOrder:    fileOrder,
+		TotalBytes:   totalBytes,
+		CreatedAt:    time.Now(),
+		UpdatedAt:    time.Now(),
 	}
 	session.SetCancel(cancel)
 	c.mgr.AddSession(session)
@@ -128,6 +158,7 @@ func (c *Client) runSend(ctx context.Context, session *SessionState, targetAddr 
 		SenderID:          cfg.DeviceID,
 		SenderName:        cfg.DeviceName,
 		SenderFingerprint: selfFP,
+		GroupHash:         config.GroupHash(cfg.GroupID),
 		Files:             prepareFiles,
 	}
 
@@ -138,8 +169,7 @@ func (c *Client) runSend(ctx context.Context, session *SessionState, targetAddr 
 			c.mgr.MarkStatus(session, StatusCancelled)
 			return
 		}
-		c.mgr.MarkStatus(session, StatusFailed)
-		c.mgr.EmitError(session.ID, fmt.Sprintf("连接目标失败: %v", err))
+		c.mgr.MarkFailed(session, fmt.Sprintf("连接目标失败: %v", err))
 		return
 	}
 
@@ -159,8 +189,7 @@ func (c *Client) runSend(ctx context.Context, session *SessionState, targetAddr 
 				c.mgr.MarkStatus(session, StatusCancelled)
 				return
 			}
-			c.mgr.MarkStatus(session, StatusFailed)
-			c.mgr.EmitError(session.ID, fmt.Sprintf("等待对方确认失败: %v", err))
+			c.mgr.MarkFailed(session, fmt.Sprintf("等待对方确认失败: %v", err))
 			return
 		}
 		if statusResp.Status == StatusRejected {
@@ -209,8 +238,7 @@ func (c *Client) runSend(ctx context.Context, session *SessionState, targetAddr 
 				c.mgr.MarkStatus(session, StatusCancelled)
 				return
 			}
-			c.mgr.MarkStatus(session, StatusFailed)
-			c.mgr.EmitError(session.ID, fmt.Sprintf("发送文件 %s 失败: %v", filepath.Base(fstate.LocalPath), err))
+			c.mgr.MarkFailed(session, fmt.Sprintf("发送文件 %s 失败: %v", filepath.Base(fstate.LocalPath), err))
 			return
 		}
 	}
@@ -382,6 +410,147 @@ func uploadChunkWithRetry(
 	return fmt.Errorf("chunk %d failed after %d retries: %w", chunkIdx, maxChunkRetries, lastErr)
 }
 
+// JoinGroup exchanges a temporary join code with targetAddr for its permanent group_id.
+func (c *Client) JoinGroup(ctx context.Context, targetAddr, code string) (string, error) {
+	raw, err := json.Marshal(GroupJoinRequest{Code: code})
+	if err != nil {
+		return "", err
+	}
+
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: lcrypto.ClientTLSConfig(nil),
+			DialContext: (&net.Dialer{
+				Timeout: 5 * time.Second,
+			}).DialContext,
+		},
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "https://"+targetAddr+"/api/v1/p2p/group/join", bytes.NewReader(raw))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		trimmedMsg := strings.TrimSpace(string(msg))
+		if trimmedMsg != "" {
+			return "", errors.New(trimmedMsg)
+		}
+		return "", fmt.Errorf("加入分组失败 (%d)", resp.StatusCode)
+	}
+
+	var out GroupJoinResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(out.GroupID) == "" {
+		return "", errors.New("对方未返回有效的分组标识")
+	}
+	return strings.TrimSpace(out.GroupID), nil
+}
+
+// SendClipboard sends text or a URL to targetAddr over HTTPS and returns the recorded entry.
+func (c *Client) SendClipboard(ctx context.Context, targetAddr, text string, autoSync bool) (ClipboardEntry, error) {
+	if targetAddr == "" {
+		return ClipboardEntry{}, errors.New("未选择目标设备")
+	}
+	if strings.TrimSpace(text) == "" {
+		return ClipboardEntry{}, errors.New("文本内容不能为空")
+	}
+	if len(text) > 1024*1024 {
+		return ClipboardEntry{}, errors.New("文本内容过大（上限 1MB）")
+	}
+
+	cfg := c.cfgMgr.Get()
+	receiverName := targetAddr
+	isSameGroup := false
+	if c.disc != nil {
+		for _, p := range c.disc.GetPeers() {
+			if p.Addr == targetAddr {
+				if p.DeviceName != "" {
+					receiverName = p.DeviceName
+				}
+				isSameGroup = p.IsSameGroup
+				break
+			}
+		}
+	}
+	localIP := "127.0.0.1"
+	if cand, err := discovery.SelectBestInterface(cfg.PreferredIface); err == nil {
+		localIP = cand.IPv4.String()
+	}
+	senderAddr := fmt.Sprintf("%s:%d", localIP, cfg.Port)
+
+	raw, err := json.Marshal(ClipboardSendRequest{
+		SenderID:   cfg.DeviceID,
+		SenderName: cfg.DeviceName,
+		GroupHash:  config.GroupHash(cfg.GroupID),
+		Text:       text,
+		AutoSync:   autoSync,
+	})
+	if err != nil {
+		return ClipboardEntry{}, err
+	}
+
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: lcrypto.ClientTLSConfig(nil),
+			DialContext: (&net.Dialer{
+				Timeout: 5 * time.Second,
+			}).DialContext,
+		},
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "https://"+targetAddr+"/api/v1/p2p/clipboard", bytes.NewReader(raw))
+	if err != nil {
+		return ClipboardEntry{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return ClipboardEntry{}, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		trimmedMsg := strings.TrimSpace(string(msg))
+		if trimmedMsg != "" {
+			return ClipboardEntry{}, errors.New(trimmedMsg)
+		}
+		return ClipboardEntry{}, fmt.Errorf("发送剪贴板失败 (%d)", resp.StatusCode)
+	}
+
+	return ClipboardEntry{
+		ID:           uuid.NewString(),
+		Direction:    string(DirectionSend),
+		SenderID:     cfg.DeviceID,
+		SenderName:   cfg.DeviceName,
+		SenderAddr:   senderAddr,
+		ReceiverName: receiverName,
+		ReceiverAddr: targetAddr,
+		Text:         text,
+		IsSameGroup:  isSameGroup,
+		AutoSync:     autoSync,
+		CreatedAt:    time.Now().Unix(),
+	}, nil
+}
+
 func doPrepare(ctx context.Context, client *http.Client, baseURL string, reqBody PrepareRequest) (PrepareResponse, error) {
 	var out PrepareResponse
 	raw, err := json.Marshal(reqBody)
@@ -404,7 +573,11 @@ func doPrepare(ctx context.Context, client *http.Client, baseURL string, reqBody
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return out, fmt.Errorf("prepare failed (%d): %s", resp.StatusCode, string(msg))
+		trimmedMsg := strings.TrimSpace(string(msg))
+		if resp.StatusCode == http.StatusForbidden && trimmedMsg != "" {
+			return out, errors.New(trimmedMsg)
+		}
+		return out, fmt.Errorf("prepare failed (%d): %s", resp.StatusCode, trimmedMsg)
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return out, err

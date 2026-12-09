@@ -3,6 +3,7 @@ package transfer
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,15 +25,32 @@ import (
 	"lanbridge/internal/fsutil"
 )
 
+// InviteValidator validates temporary group join codes and returns the permanent group ID.
+type InviteValidator interface {
+	ValidateJoinCode(code string) (groupID string, ok bool)
+}
+
 // Server is the P2P HTTPS receiver listening on :53317.
 type Server struct {
-	mgr      *Manager
-	cfgMgr   *config.Manager
-	identity *lcrypto.TLSIdentity
-	disc     *discovery.Service
+	mgr              *Manager
+	cfgMgr           *config.Manager
+	identity         *lcrypto.TLSIdentity
+	disc             *discovery.Service
+	inviteValidator  InviteValidator
+	clipboardHandler func(ClipboardEntry)
 
 	httpSrv *http.Server
 	ln      net.Listener
+}
+
+// SetInviteValidator registers the validator for temporary group join codes.
+func (s *Server) SetInviteValidator(v InviteValidator) {
+	s.inviteValidator = v
+}
+
+// SetClipboardHandler registers a callback invoked when clipboard text/links arrive.
+func (s *Server) SetClipboardHandler(fn func(ClipboardEntry)) {
+	s.clipboardHandler = fn
 }
 
 // NewServer creates a P2P HTTPS server.
@@ -52,6 +70,8 @@ func (s *Server) Start(port int) error {
 	mux.HandleFunc("GET /api/v1/p2p/session/{session_id}/status", s.handleStatus)
 	mux.HandleFunc("POST /api/v1/p2p/upload", s.handleUpload)
 	mux.HandleFunc("POST /api/v1/p2p/complete", s.handleComplete)
+	mux.HandleFunc("POST /api/v1/p2p/group/join", s.handleGroupJoin)
+	mux.HandleFunc("POST /api/v1/p2p/clipboard", s.handleClipboard)
 
 	addr := fmt.Sprintf("0.0.0.0:%d", port)
 	rawLn, err := net.Listen("tcp", addr)
@@ -99,6 +119,9 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := s.cfgMgr.Get()
+	localGH := config.GroupHash(cfg.GroupID)
+	isSameGroup := localGH != "" && subtle.ConstantTimeCompare([]byte(req.GroupHash), []byte(localGH)) == 1
+
 	sessionID := uuid.NewString()
 
 	fp := req.SenderFingerprint
@@ -156,35 +179,48 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 	if senderName == "" {
 		senderName = r.RemoteAddr
 	}
+	localIP := "127.0.0.1"
+	if cand, err := discovery.SelectBestInterface(cfg.PreferredIface); err == nil {
+		localIP = cand.IPv4.String()
+	}
+	localAddr := fmt.Sprintf("%s:%d", localIP, cfg.Port)
 
+	now := time.Now()
 	session := &SessionState{
-		ID:          sessionID,
-		Direction:   DirectionReceive,
-		PeerID:      req.SenderID,
-		PeerName:    senderName,
-		PeerAddr:    r.RemoteAddr,
-		Fingerprint: fp,
-		SaveDir:     cfg.SaveDir,
-		Status:      status,
-		Files:       filesMap,
-		FileOrder:   fileOrder,
-		TotalBytes:  totalBytes,
-		CreatedAt:   time.Now(),
-		UpdatedAt:   time.Now(),
+		ID:           sessionID,
+		Direction:    DirectionReceive,
+		PeerID:       req.SenderID,
+		PeerName:     senderName,
+		PeerAddr:     r.RemoteAddr,
+		SenderName:   senderName,
+		SenderAddr:   r.RemoteAddr,
+		ReceiverName: cfg.DeviceName,
+		ReceiverAddr: localAddr,
+		Fingerprint:  fp,
+		SaveDir:      cfg.SaveDir,
+		Status:       status,
+		Files:        filesMap,
+		FileOrder:    fileOrder,
+		TotalBytes:   totalBytes,
+		CreatedAt:    now,
+		UpdatedAt:    now,
 	}
 	s.mgr.AddSession(session)
 
-	if status == StatusPendingApproval {
-		s.mgr.EmitIncoming(IncomingTransferEvent{
-			SessionID:   sessionID,
-			SenderID:    req.SenderID,
-			SenderName:  senderName,
-			FileCount:   len(req.Files),
-			TotalSize:   totalBytes,
-			Files:       summaries,
-			Fingerprint: fp,
-		})
-	} else {
+	s.mgr.EmitIncoming(IncomingTransferEvent{
+		SessionID:    sessionID,
+		SenderID:     req.SenderID,
+		SenderName:   senderName,
+		SenderAddr:   r.RemoteAddr,
+		IsSameGroup:  isSameGroup,
+		AutoAccepted: cfg.AutoAccept,
+		StartedAt:    now.Unix(),
+		FileCount:    len(req.Files),
+		TotalSize:    totalBytes,
+		Files:        summaries,
+		Fingerprint:  fp,
+	})
+	if status != StatusPendingApproval {
 		s.mgr.EmitProgressNow(session)
 	}
 
@@ -318,6 +354,73 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	fs.mu.Unlock()
 
 	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Server) handleGroupJoin(w http.ResponseWriter, r *http.Request) {
+	if s.inviteValidator == nil {
+		http.Error(w, "当前未开启加入口令", http.StatusForbidden)
+		return
+	}
+	var req GroupJoinRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json body", http.StatusBadRequest)
+		return
+	}
+	groupID, ok := s.inviteValidator.ValidateJoinCode(req.Code)
+	if !ok || groupID == "" {
+		http.Error(w, "加入口令无效或已过期", http.StatusForbidden)
+		return
+	}
+	writeJSON(w, http.StatusOK, GroupJoinResponse{GroupID: groupID})
+}
+
+func (s *Server) handleClipboard(w http.ResponseWriter, r *http.Request) {
+	var req ClipboardSendRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1024*1024+4096)).Decode(&req); err != nil {
+		http.Error(w, "invalid json body", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Text) == "" {
+		http.Error(w, "文本内容不能为空", http.StatusBadRequest)
+		return
+	}
+	if len(req.Text) > 1024*1024 {
+		http.Error(w, "文本内容过大（上限 1MB）", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	cfg := s.cfgMgr.Get()
+	localGH := config.GroupHash(cfg.GroupID)
+	isSameGroup := localGH != "" && subtle.ConstantTimeCompare([]byte(req.GroupHash), []byte(localGH)) == 1
+
+	senderName := strings.TrimSpace(req.SenderName)
+	if senderName == "" {
+		senderName = r.RemoteAddr
+	}
+	localIP := "127.0.0.1"
+	if cand, err := discovery.SelectBestInterface(cfg.PreferredIface); err == nil {
+		localIP = cand.IPv4.String()
+	}
+
+	entry := ClipboardEntry{
+		ID:           uuid.NewString(),
+		Direction:    string(DirectionReceive),
+		SenderID:     req.SenderID,
+		SenderName:   senderName,
+		SenderAddr:   r.RemoteAddr,
+		ReceiverName: cfg.DeviceName,
+		ReceiverAddr: fmt.Sprintf("%s:%d", localIP, cfg.Port),
+		Text:         req.Text,
+		IsSameGroup:  isSameGroup,
+		AutoSync:     req.AutoSync,
+		AutoCopied:   isSameGroup,
+		CreatedAt:    time.Now().Unix(),
+	}
+
+	if s.clipboardHandler != nil {
+		s.clipboardHandler(entry)
+	}
+	writeJSON(w, http.StatusOK, entry)
 }
 
 func (s *Server) handleComplete(w http.ResponseWriter, r *http.Request) {

@@ -16,6 +16,7 @@ type EventSink interface {
 	OnIncoming(IncomingTransferEvent)
 	OnProgress(ProgressEvent)
 	OnError(ErrorEvent)
+	OnHistoryUpdated([]TransferLogEntry)
 }
 
 // Manager coordinates active and completed transfer sessions, chunk bitmaps,
@@ -24,8 +25,16 @@ type Manager struct {
 	mu       sync.RWMutex
 	sessions map[string]*SessionState
 	sink     EventSink
+	history  *HistoryStore
 	stopCh   chan struct{}
 	stopOnce sync.Once
+}
+
+// SetHistory attaches a persistent HistoryStore for recording terminal transfer logs.
+func (m *Manager) SetHistory(h *HistoryStore) {
+	m.mu.Lock()
+	m.history = h
+	m.mu.Unlock()
 }
 
 // NewManager creates a transfer Manager and starts its 200ms progress reporter.
@@ -107,8 +116,18 @@ func (m *Manager) RespondIncoming(sessionID string, accept bool) error {
 	}
 	s.UpdatedAt = time.Now()
 	ev := s.toProgressEventLocked()
+	var logEntry TransferLogEntry
+	var shouldLog bool
+	if !accept {
+		s.ErrorMsg = "接收方已拒绝"
+		ev.ErrorMsg = s.ErrorMsg
+		logEntry, shouldLog = m.buildTerminalLogLocked(s)
+	}
 	s.mu.Unlock()
 
+	if shouldLog {
+		m.persistLog(logEntry)
+	}
 	if m.sink != nil {
 		m.sink.OnProgress(ev)
 	}
@@ -144,8 +163,12 @@ func (m *Manager) CancelTransfer(sessionID string) error {
 		fs.mu.Unlock()
 	}
 	ev := s.toProgressEventLocked()
+	logEntry, shouldLog := m.buildTerminalLogLocked(s)
 	s.mu.Unlock()
 
+	if shouldLog {
+		m.persistLog(logEntry)
+	}
 	if m.sink != nil {
 		m.sink.OnProgress(ev)
 	}
@@ -250,19 +273,47 @@ func (s *SessionState) toProgressEventLocked() ProgressEvent {
 			fileName = filepath.Base(f.Meta.RelativePath)
 		}
 	}
+	canRetry := s.Direction == DirectionSend && len(s.SourcePaths) > 0 &&
+		(s.Status == StatusFailed || s.Status == StatusRejected || s.Status == StatusCancelled)
 	return ProgressEvent{
 		SessionID:        s.ID,
 		Direction:        s.Direction,
+		PeerID:           s.PeerID,
 		PeerName:         s.PeerName,
+		SenderName:       s.SenderName,
+		SenderAddr:       s.SenderAddr,
+		ReceiverName:     s.ReceiverName,
+		ReceiverAddr:     s.ReceiverAddr,
 		FileName:         fileName,
+		FileNames:        s.sampleFileNamesLocked(3),
 		FileCount:        len(s.FileOrder),
 		TransferredBytes: s.TransferredBytes,
 		TotalBytes:       s.TotalBytes,
 		SpeedMBps:        s.speedMBps,
 		ETASeconds:       eta,
+		StartedAt:        s.CreatedAt.Unix(),
 		Status:           s.Status,
+		CanRetry:         canRetry,
+		ErrorMsg:         s.ErrorMsg,
 		SavePath:         s.LastSavePath,
 	}
+}
+
+func (s *SessionState) sampleFileNamesLocked(limit int) []string {
+	if len(s.FileOrder) == 0 {
+		return nil
+	}
+	n := len(s.FileOrder)
+	if n > limit {
+		n = limit
+	}
+	names := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		if f, ok := s.Files[s.FileOrder[i]]; ok {
+			names = append(names, filepath.Base(f.Meta.RelativePath))
+		}
+	}
+	return names
 }
 
 // GetReceivedChunksSnapshot returns sorted chunk indices for every file in the session.
@@ -309,18 +360,84 @@ func (s *SessionState) AddTransferredBytes(n int64, currentFile string) {
 
 // MarkStatus updates the session status and emits an immediate progress event.
 func (m *Manager) MarkStatus(s *SessionState, status SessionStatus) {
+	m.markTerminal(s, status, "")
+}
+
+// MarkFailed marks a session as failed with an explicit error reason, logs it,
+// and notifies both progress and error sinks.
+func (m *Manager) MarkFailed(s *SessionState, errMsg string) {
+	m.markTerminal(s, StatusFailed, errMsg)
+	if errMsg != "" {
+		m.EmitError(s.ID, errMsg)
+	}
+}
+
+func (m *Manager) markTerminal(s *SessionState, status SessionStatus, errMsg string) {
 	s.mu.Lock()
 	s.Status = status
+	if errMsg != "" {
+		s.ErrorMsg = errMsg
+	}
 	s.UpdatedAt = time.Now()
 	if status == StatusCompleted {
 		s.TransferredBytes = s.TotalBytes
 		s.speedMBps = 0
 	}
 	ev := s.toProgressEventLocked()
+	var logEntry TransferLogEntry
+	var shouldLog bool
+	if isTerminalStatus(status) {
+		logEntry, shouldLog = m.buildTerminalLogLocked(s)
+	}
 	s.mu.Unlock()
 
+	if shouldLog {
+		m.persistLog(logEntry)
+	}
 	if m.sink != nil {
 		m.sink.OnProgress(ev)
+	}
+}
+
+func isTerminalStatus(status SessionStatus) bool {
+	return status == StatusCompleted || status == StatusFailed || status == StatusRejected || status == StatusCancelled
+}
+
+func (m *Manager) buildTerminalLogLocked(s *SessionState) (TransferLogEntry, bool) {
+	if s.logged {
+		return TransferLogEntry{}, false
+	}
+	s.logged = true
+	return TransferLogEntry{
+		ID:           s.ID,
+		Direction:    string(s.Direction),
+		PeerID:       s.PeerID,
+		SenderName:   s.SenderName,
+		SenderAddr:   s.SenderAddr,
+		ReceiverName: s.ReceiverName,
+		ReceiverAddr: s.ReceiverAddr,
+		FileNames:    s.sampleFileNamesLocked(5),
+		SourcePaths:  append([]string(nil), s.SourcePaths...),
+		FileCount:    len(s.FileOrder),
+		TotalBytes:   s.TotalBytes,
+		Status:       string(s.Status),
+		ErrorMsg:     s.ErrorMsg,
+		SavePath:     s.LastSavePath,
+		StartedAt:    s.CreatedAt.Unix(),
+		FinishedAt:   s.UpdatedAt.Unix(),
+	}, true
+}
+
+func (m *Manager) persistLog(entry TransferLogEntry) {
+	m.mu.RLock()
+	h := m.history
+	m.mu.RUnlock()
+	if h == nil {
+		return
+	}
+	_ = h.Add(entry)
+	if m.sink != nil {
+		m.sink.OnHistoryUpdated(h.List())
 	}
 }
 

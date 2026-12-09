@@ -42,6 +42,7 @@ type PrepareRequest struct {
 	SenderID          string     `json:"sender_id"`
 	SenderName        string     `json:"sender_name"`
 	SenderFingerprint string     `json:"sender_fingerprint,omitempty"`
+	GroupHash         string     `json:"group_hash,omitempty"`
 	Files             []FileMeta `json:"files"`
 }
 
@@ -58,6 +59,39 @@ type StatusResponse struct {
 	ReceivedChunks map[string][]int `json:"received_chunks"`
 }
 
+type GroupJoinRequest struct {
+	Code string `json:"code"`
+}
+
+type GroupJoinResponse struct {
+	GroupID string `json:"group_id"`
+}
+
+// ClipboardSendRequest is sent by a peer to share text or URLs.
+type ClipboardSendRequest struct {
+	SenderID   string `json:"sender_id"`
+	SenderName string `json:"sender_name"`
+	GroupHash  string `json:"group_hash,omitempty"`
+	Text       string `json:"text"`
+	AutoSync   bool   `json:"auto_sync,omitempty"`
+}
+
+// ClipboardEntry represents a sent or received clipboard/text item.
+type ClipboardEntry struct {
+	ID           string `json:"id"`
+	Direction    string `json:"direction"`
+	SenderID     string `json:"sender_id,omitempty"`
+	SenderName   string `json:"sender_name"`
+	SenderAddr   string `json:"sender_addr"`
+	ReceiverName string `json:"receiver_name"`
+	ReceiverAddr string `json:"receiver_addr"`
+	Text         string `json:"text"`
+	IsSameGroup  bool   `json:"is_same_group"`
+	AutoSync     bool   `json:"auto_sync,omitempty"`
+	AutoCopied   bool   `json:"auto_copied,omitempty"`
+	CreatedAt    int64  `json:"created_at"`
+}
+
 // CompleteRequest is sent by the sender when all chunks of a file are uploaded.
 type CompleteRequest struct {
 	SessionID string `json:"session_id"`
@@ -72,27 +106,40 @@ type IncomingFileSummary struct {
 
 // IncomingTransferEvent is emitted to the frontend as "transfer:incoming".
 type IncomingTransferEvent struct {
-	SessionID   string                `json:"session_id"`
-	SenderID    string                `json:"sender_id"`
-	SenderName  string                `json:"sender_name"`
-	FileCount   int                   `json:"file_count"`
-	TotalSize   int64                 `json:"total_size"`
-	Files       []IncomingFileSummary `json:"files"`
-	Fingerprint string                `json:"fingerprint"`
+	SessionID    string                `json:"session_id"`
+	SenderID     string                `json:"sender_id"`
+	SenderName   string                `json:"sender_name"`
+	SenderAddr   string                `json:"sender_addr"`
+	IsSameGroup  bool                  `json:"is_same_group"`
+	AutoAccepted bool                  `json:"auto_accepted"`
+	StartedAt    int64                 `json:"started_at"`
+	FileCount    int                   `json:"file_count"`
+	TotalSize    int64                 `json:"total_size"`
+	Files        []IncomingFileSummary `json:"files"`
+	Fingerprint  string                `json:"fingerprint"`
 }
 
 // ProgressEvent is emitted to the frontend as "transfer:progress".
 type ProgressEvent struct {
 	SessionID        string        `json:"session_id"`
 	Direction        Direction     `json:"direction"`
+	PeerID           string        `json:"peer_id,omitempty"`
 	PeerName         string        `json:"peer_name"`
+	SenderName       string        `json:"sender_name"`
+	SenderAddr       string        `json:"sender_addr"`
+	ReceiverName     string        `json:"receiver_name"`
+	ReceiverAddr     string        `json:"receiver_addr"`
 	FileName         string        `json:"file_name"`
+	FileNames        []string      `json:"file_names,omitempty"`
 	FileCount        int           `json:"file_count"`
 	TransferredBytes int64         `json:"transferred_bytes"`
 	TotalBytes       int64         `json:"total_bytes"`
 	SpeedMBps        float64       `json:"speed_mbps"`
 	ETASeconds       int64         `json:"eta_seconds"`
+	StartedAt        int64         `json:"started_at"`
 	Status           SessionStatus `json:"status"`
+	CanRetry         bool          `json:"can_retry,omitempty"`
+	ErrorMsg         string        `json:"error_msg,omitempty"`
 	SavePath         string        `json:"save_path,omitempty"`
 }
 
@@ -116,16 +163,23 @@ type FileState struct {
 
 // SessionState tracks a complete send or receive transfer session.
 type SessionState struct {
-	ID          string
-	Direction   Direction
-	PeerID      string
-	PeerName    string
-	PeerAddr    string
-	Fingerprint string
-	SaveDir     string
+	ID           string
+	Direction    Direction
+	PeerID       string
+	PeerName     string
+	PeerAddr     string
+	SenderName   string
+	SenderAddr   string
+	ReceiverName string
+	ReceiverAddr string
+	Fingerprint  string
+	SaveDir      string
+	SourcePaths  []string
 
 	mu               sync.RWMutex
 	Status           SessionStatus
+	ErrorMsg         string
+	logged           bool
 	Files            map[string]*FileState
 	FileOrder        []string
 	TotalBytes       int64

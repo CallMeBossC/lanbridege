@@ -16,7 +16,10 @@
             <span class="brand-dot"></span>
             <span>LANBridge</span>
           </div>
-          <button id="theme-toggle" class="icon-btn" title="切换浅色/深色主题" aria-label="切换主题">🌓</button>
+          <div class="local-card-actions">
+            <button id="btn-refresh-network" class="icon-btn" title="刷新本机 IP 与局域网设备" aria-label="刷新网络">🔄</button>
+            <button id="theme-toggle" class="icon-btn" title="切换浅色/深色主题" aria-label="切换主题">🌓</button>
+          </div>
         </div>
         <div class="local-device">
           <div id="local-os-icon" class="os-avatar">💻</div>
@@ -25,11 +28,16 @@
             <div id="local-addr" class="local-addr">0.0.0.0:53317</div>
           </div>
         </div>
+        <button id="local-group-badge" class="local-group-badge" title="点击设置身份分组口令">🌐 未设分组（点击设置）</button>
       </div>
 
       <div class="peers-header">
         <span>局域网在线设备</span>
-        <span id="peer-count" class="count-pill">0</span>
+        <div class="peers-header-right">
+          <button id="btn-refresh-peers" class="icon-btn" title="重新搜索局域网设备" aria-label="刷新设备列表">🔄</button>
+          <button id="btn-filter-mine" class="filter-chip hidden" title="切换仅显示同分组设备">仅看我的</button>
+          <span id="peer-count" class="count-pill">0</span>
+        </div>
       </div>
 
       <div id="peer-list" class="peer-list">
@@ -51,35 +59,69 @@
         </div>
       </header>
 
-      <!-- 文件选择与拖拽区 -->
+      <!-- 文件选择 / 剪贴板发送区 -->
       <section class="send-section">
-        <div id="drop-zone" class="drop-zone">
-          <div class="drop-icon">📂</div>
-          <div class="drop-title">将文件或文件夹拖拽到此处</div>
-          <div class="drop-subtitle">支持大文件流式分片传输与断点续传，支持多文件与整个文件夹</div>
-          <div class="drop-actions">
-            <button id="btn-select-files" class="btn btn-primary">选择文件</button>
-            <button id="btn-select-folder" class="btn btn-secondary">选择文件夹</button>
+        <div class="send-mode-bar">
+          <button id="mode-files" class="mode-btn active" type="button">📁 传文件</button>
+          <button id="mode-clipboard" class="mode-btn" type="button">📋 传文本 / 剪贴板</button>
+        </div>
+
+        <div id="file-send-panel">
+          <div id="drop-zone" class="drop-zone">
+            <div class="drop-icon">📂</div>
+            <div class="drop-title">将文件或文件夹拖拽到此处</div>
+            <div class="drop-subtitle">支持大文件流式分片传输与断点续传，支持多文件与整个文件夹</div>
+            <div class="drop-actions">
+              <button id="btn-select-files" class="btn btn-primary">选择文件</button>
+              <button id="btn-select-folder" class="btn btn-secondary">选择文件夹</button>
+            </div>
+          </div>
+
+          <div id="pending-panel" class="pending-panel hidden">
+            <div class="pending-header">
+              <span id="pending-summary">待发送清单 (0 项)</span>
+              <div class="pending-header-actions">
+                <button id="btn-clear-pending" class="btn btn-text">清空</button>
+                <button id="btn-start-send" class="btn btn-primary">开始发送</button>
+              </div>
+            </div>
+            <ul id="pending-list" class="pending-list"></ul>
           </div>
         </div>
 
-        <div id="pending-panel" class="pending-panel hidden">
-          <div class="pending-header">
-            <span id="pending-summary">待发送清单 (0 项)</span>
-            <div class="pending-header-actions">
-              <button id="btn-clear-pending" class="btn btn-text">清空</button>
-              <button id="btn-start-send" class="btn btn-primary">开始发送</button>
-            </div>
+        <div id="clipboard-send-panel" class="clipboard-send-panel hidden">
+          <textarea id="clip-input" class="clip-textarea" rows="3" placeholder="输入或粘贴文本、链接（Ctrl/Cmd + Enter 发送给目标设备）"></textarea>
+          <div class="clip-actions">
+            <button id="btn-send-sys-clip" class="btn btn-secondary" type="button">发送当前剪贴板</button>
+            <button id="btn-send-clip-text" class="btn btn-primary" type="button">发送文本</button>
           </div>
-          <ul id="pending-list" class="pending-list"></ul>
         </div>
       </section>
 
-      <!-- 传输任务列表 -->
+      <!-- 传输任务与传输日志 -->
       <section class="tasks-section">
-        <div class="section-title">传输任务</div>
+        <div class="tasks-header-bar">
+          <div class="tab-group">
+            <button id="tab-tasks" class="tab-btn active" type="button">传输任务</button>
+            <button id="tab-history" class="tab-btn" type="button">
+              <span>传输日志</span>
+              <span id="history-count" class="count-pill">0</span>
+            </button>
+            <button id="tab-clipboard" class="tab-btn" type="button">
+              <span>剪贴板</span>
+              <span id="clipboard-count" class="count-pill">0</span>
+            </button>
+          </div>
+          <button id="btn-clear-history" class="btn btn-text btn-sm hidden" type="button">清空日志</button>
+        </div>
         <div id="task-list" class="task-list">
           <div class="empty-tasks">暂无传输任务</div>
+        </div>
+        <div id="history-list" class="history-list hidden">
+          <div class="empty-tasks">暂无传输日志</div>
+        </div>
+        <div id="clipboard-list" class="clipboard-list hidden">
+          <div class="empty-tasks">暂无剪贴板记录</div>
         </div>
       </section>
     </main>
@@ -144,6 +186,26 @@
           <input id="cfg-device-name" class="input" type="text" />
         </div>
         <div class="field">
+          <div class="group-status-row">
+            <label class="field-label">我的设备分组</label>
+            <button id="btn-leave-group" type="button" class="btn btn-text hidden">退出分组</button>
+          </div>
+          <div id="cfg-group-status" class="group-status-pill">当前未加入分组</div>
+          <button id="btn-create-invite" type="button" class="btn btn-secondary">生成加入口令（10 分钟有效）</button>
+          <div id="invite-code-box" class="invite-box hidden">
+            <div class="invite-code-row">
+              <span id="invite-code-value" class="invite-code-text">LB-XXXX-XXXX</span>
+              <button id="btn-copy-invite" type="button" class="btn btn-secondary btn-sm">复制</button>
+            </div>
+            <div id="invite-countdown" class="invite-countdown"></div>
+          </div>
+          <div class="input-group">
+            <input id="cfg-join-code" class="input" type="text" autocomplete="off" placeholder="输入其他设备的 10 分钟加入口令（如 LB-XXXX-XXXX）" />
+            <button id="btn-join-group" type="button" class="btn btn-primary">加入分组</button>
+          </div>
+          <div class="field-hint">分组永久有效且不会撞车；同分组设备自动置顶并标记「我的」，仍可与局域网其他人正常互传</div>
+        </div>
+        <div class="field">
           <label class="field-label" for="cfg-save-dir">默认保存目录</label>
           <div class="input-group">
             <input id="cfg-save-dir" class="input" type="text" readonly />
@@ -163,6 +225,13 @@
         <div class="field field-switch">
           <label class="field-label" for="cfg-auto-accept">自动接收（免弹窗确认）</label>
           <input id="cfg-auto-accept" type="checkbox" />
+        </div>
+        <div class="field">
+          <div class="field-switch">
+            <label class="field-label" for="cfg-auto-sync-clipboard">同分组自动同步系统剪贴板</label>
+            <input id="cfg-auto-sync-clipboard" type="checkbox" />
+          </div>
+          <div class="field-hint">开启后，复制文本会自动同步到「我的分组」其他在线设备；仅同分组发来的内容会自动写入本机剪贴板</div>
         </div>
       </div>
       <div class="modal-footer">

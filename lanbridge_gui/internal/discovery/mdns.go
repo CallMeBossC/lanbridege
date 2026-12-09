@@ -14,11 +14,12 @@ import (
 )
 
 const (
-	MDNSService     = "_lanbridge._tcp"
-	MDNSDomain      = "local."
-	scanInterval    = 8 * time.Second
-	scanTimeout     = 3 * time.Second
-	peerExpireAfter = 25 * time.Second
+	MDNSService        = "_lanbridge._tcp"
+	MDNSDomain         = "local."
+	scanInterval       = 8 * time.Second
+	scanTimeout        = 3 * time.Second
+	refreshScanTimeout = 2500 * time.Millisecond
+	peerExpireAfter    = 25 * time.Second
 )
 
 // PeerInfo describes a discovered or manually added LANBridge peer.
@@ -30,27 +31,41 @@ type PeerInfo struct {
 	Port        int    `json:"port"`
 	Addr        string `json:"addr"`
 	Fingerprint string `json:"fingerprint"`
+	GroupHash   string `json:"group_hash,omitempty"`
+	JoinHash    string `json:"join_hash,omitempty"`
+	IsSameGroup bool   `json:"is_same_group"`
 	LastSeen    int64  `json:"last_seen"`
 	Manual      bool   `json:"manual"`
 }
 
 // Service manages mDNS registration, periodic scanning, and the thread-safe peer table.
 type Service struct {
-	mu       sync.RWMutex
-	peers    map[string]PeerInfo
-	server   *zeroconf.Server
-	cancel   context.CancelFunc
-	onChange func([]PeerInfo)
+	mu              sync.RWMutex
+	peers           map[string]PeerInfo
+	server          *zeroconf.Server
+	cancel          context.CancelFunc
+	onChange        func([]PeerInfo)
+	onNetworkChange func()
 
 	deviceID       string
 	deviceName     string
 	port           int
 	fpPrefix       string
 	preferredIface string
+	groupHash      string
+	joinHash       string
+	lastIPSig      string
+}
+
+// SetOnNetworkChange registers a callback invoked when local physical IPv4 addresses change.
+func (s *Service) SetOnNetworkChange(fn func()) {
+	s.mu.Lock()
+	s.onNetworkChange = fn
+	s.mu.Unlock()
 }
 
 // NewService creates a new mDNS discovery service.
-func NewService(deviceID, deviceName string, port int, fpPrefix, preferredIface string, onChange func([]PeerInfo)) *Service {
+func NewService(deviceID, deviceName string, port int, fpPrefix, preferredIface, groupHash string, onChange func([]PeerInfo)) *Service {
 	return &Service{
 		peers:          make(map[string]PeerInfo),
 		onChange:       onChange,
@@ -59,6 +74,7 @@ func NewService(deviceID, deviceName string, port int, fpPrefix, preferredIface 
 		port:           port,
 		fpPrefix:       fpPrefix,
 		preferredIface: preferredIface,
+		groupHash:      groupHash,
 	}
 }
 
@@ -69,6 +85,20 @@ func (s *Service) Start() error {
 		s.cancel()
 		s.cancel = nil
 	}
+	if err := s.registerServerLocked(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	s.mu.Unlock()
+
+	go s.loop(ctx)
+	return nil
+}
+
+func (s *Service) registerServerLocked() error {
 	if s.server != nil {
 		s.server.Shutdown()
 		s.server = nil
@@ -81,31 +111,79 @@ func (s *Service) Start() error {
 		"name=" + s.deviceName,
 		"fp=" + s.fpPrefix,
 	}
+	if s.groupHash != "" {
+		txt = append(txt, "gh="+s.groupHash)
+	}
+	if s.joinHash != "" {
+		txt = append(txt, "jh="+s.joinHash)
+	}
 	instance := fmt.Sprintf("LANBridge-%s-%s", sanitizeInstance(s.deviceName), shortID(s.deviceID))
 
 	srv, err := zeroconf.Register(instance, MDNSService, MDNSDomain, s.port, txt, ifaces)
 	if err != nil {
-		s.mu.Unlock()
 		return fmt.Errorf("register mdns: %w", err)
 	}
 	s.server = srv
-
-	ctx, cancel := context.WithCancel(context.Background())
-	s.cancel = cancel
-	s.mu.Unlock()
-
-	go s.loop(ctx)
+	s.lastIPSig = ActiveIPv4Signature(s.preferredIface)
 	return nil
 }
 
 // UpdateConfig updates advertised metadata and restarts mDNS registration.
-func (s *Service) UpdateConfig(deviceName string, port int, preferredIface string) error {
+func (s *Service) UpdateConfig(deviceName string, port int, preferredIface, groupHash, joinHash string) error {
 	s.mu.Lock()
+	groupChanged := s.groupHash != groupHash
 	s.deviceName = deviceName
 	s.port = port
 	s.preferredIface = preferredIface
+	s.groupHash = groupHash
+	s.joinHash = joinHash
+	var list []PeerInfo
+	if groupChanged {
+		for id, p := range s.peers {
+			p.IsSameGroup = groupHash != "" && p.GroupHash == groupHash
+			s.peers[id] = p
+		}
+		list = s.snapshotLocked()
+	}
 	s.mu.Unlock()
+
+	if groupChanged && s.onChange != nil {
+		s.onChange(list)
+	}
 	return s.Start()
+}
+
+// FindPeerByJoinHash locates a peer advertising the given join code hash,
+// checking the cached peer table first and performing up to two short scans if needed.
+func (s *Service) FindPeerByJoinHash(ctx context.Context, joinHash string) (PeerInfo, bool) {
+	if joinHash == "" {
+		return PeerInfo{}, false
+	}
+	if p, ok := s.findPeerByJoinHashOnce(joinHash); ok {
+		return p, true
+	}
+	s.scanOnce(ctx)
+	if p, ok := s.findPeerByJoinHashOnce(joinHash); ok {
+		return p, true
+	}
+	select {
+	case <-ctx.Done():
+		return PeerInfo{}, false
+	case <-time.After(800 * time.Millisecond):
+	}
+	s.scanOnce(ctx)
+	return s.findPeerByJoinHashOnce(joinHash)
+}
+
+func (s *Service) findPeerByJoinHashOnce(joinHash string) (PeerInfo, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, p := range s.peers {
+		if p.JoinHash == joinHash {
+			return p, true
+		}
+	}
+	return PeerInfo{}, false
 }
 
 // Stop shuts down mDNS registration and background scanning.
@@ -120,6 +198,46 @@ func (s *Service) Stop() {
 		s.server = nil
 	}
 	s.mu.Unlock()
+}
+
+// Refresh clears stale auto-discovered peers, re-binds mDNS to current interfaces,
+// and synchronously runs an active scan so peers on the new LAN are discovered immediately.
+func (s *Service) Refresh() error {
+	ctx, cancel := context.WithTimeout(context.Background(), refreshScanTimeout)
+	defer cancel()
+	return s.RefreshWithContext(ctx)
+}
+
+// RefreshWithContext clears stale auto-discovered peers, re-registers mDNS,
+// and synchronously scans within ctx.
+func (s *Service) RefreshWithContext(ctx context.Context) error {
+	s.mu.Lock()
+	for id, p := range s.peers {
+		if !p.Manual {
+			delete(s.peers, id)
+		}
+	}
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
+	regErr := s.registerServerLocked()
+	loopCtx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	list := s.snapshotLocked()
+	onChange := s.onChange
+	s.mu.Unlock()
+
+	if onChange != nil {
+		onChange(list)
+	}
+	go s.loop(loopCtx)
+
+	s.scanOnceWithTimeout(ctx, refreshScanTimeout)
+	if onChange != nil {
+		onChange(s.GetPeers())
+	}
+	return regErr
 }
 
 // GetPeers returns a sorted snapshot of currently known peers.
@@ -174,16 +292,58 @@ func (s *Service) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			s.checkLocalIPChange()
 			s.scanOnce(ctx)
 			s.pruneExpired()
 		}
 	}
 }
 
+func (s *Service) checkLocalIPChange() {
+	s.mu.RLock()
+	preferred := s.preferredIface
+	lastSig := s.lastIPSig
+	s.mu.RUnlock()
+
+	curSig := ActiveIPv4Signature(preferred)
+	if curSig == "" || curSig == lastSig {
+		return
+	}
+
+	s.mu.Lock()
+	if curSig == s.lastIPSig {
+		s.mu.Unlock()
+		return
+	}
+	for id, p := range s.peers {
+		if !p.Manual {
+			delete(s.peers, id)
+		}
+	}
+	_ = s.registerServerLocked()
+	list := s.snapshotLocked()
+	onChange := s.onChange
+	onNetChange := s.onNetworkChange
+	s.mu.Unlock()
+
+	if onChange != nil {
+		onChange(list)
+	}
+	if onNetChange != nil {
+		onNetChange()
+	}
+}
+
 func (s *Service) scanOnce(parent context.Context) {
+	s.scanOnceWithTimeout(parent, scanTimeout)
+}
+
+func (s *Service) scanOnceWithTimeout(parent context.Context, timeout time.Duration) {
 	s.mu.RLock()
 	ifaces := SelectedInterfaces(s.preferredIface)
 	selfID := s.deviceID
+	selfGroupHash := s.groupHash
+	localIP := PreferredLocalIPv4(s.preferredIface)
 	s.mu.RUnlock()
 
 	var opts []zeroconf.ClientOption
@@ -196,7 +356,7 @@ func (s *Service) scanOnce(parent context.Context) {
 	}
 
 	entries := make(chan *zeroconf.ServiceEntry, 16)
-	scanCtx, cancel := context.WithTimeout(parent, scanTimeout)
+	scanCtx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	var wg sync.WaitGroup
@@ -207,7 +367,7 @@ func (s *Service) scanOnce(parent context.Context) {
 			if entry == nil {
 				continue
 			}
-			peer, ok := parseEntry(entry, selfID)
+			peer, ok := parseEntry(entry, selfID, selfGroupHash, localIP)
 			if !ok {
 				continue
 			}
@@ -228,7 +388,10 @@ func (s *Service) upsertPeer(peer PeerInfo) {
 		prev.IP != peer.IP ||
 		prev.Port != peer.Port ||
 		prev.OS != peer.OS ||
-		prev.Fingerprint != peer.Fingerprint
+		prev.Fingerprint != peer.Fingerprint ||
+		prev.GroupHash != peer.GroupHash ||
+		prev.JoinHash != peer.JoinHash ||
+		prev.IsSameGroup != peer.IsSameGroup
 	s.peers[peer.DeviceID] = peer
 	var list []PeerInfo
 	if changed {
@@ -271,6 +434,9 @@ func (s *Service) snapshotLocked() []PeerInfo {
 		out = append(out, p)
 	}
 	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsSameGroup != out[j].IsSameGroup {
+			return out[i].IsSameGroup
+		}
 		if out[i].DeviceName != out[j].DeviceName {
 			return out[i].DeviceName < out[j].DeviceName
 		}
@@ -279,20 +445,17 @@ func (s *Service) snapshotLocked() []PeerInfo {
 	return out
 }
 
-func parseEntry(entry *zeroconf.ServiceEntry, selfID string) (PeerInfo, bool) {
+func parseEntry(entry *zeroconf.ServiceEntry, selfID, selfGroupHash string, localIP net.IP) (PeerInfo, bool) {
 	txt := parseTXT(entry.Text)
 	id := txt["id"]
 	if id == "" || id == selfID {
 		return PeerInfo{}, false
 	}
+	peerGH := txt["gh"]
+	peerJH := txt["jh"]
+	sameGroup := selfGroupHash != "" && peerGH == selfGroupHash
 
-	var ipStr string
-	for _, ip := range entry.AddrIPv4 {
-		if ip != nil && !ip.IsLoopback() {
-			ipStr = ip.String()
-			break
-		}
-	}
+	ipStr := selectPeerIPv4(entry.AddrIPv4, localIP)
 	if ipStr == "" {
 		return PeerInfo{}, false
 	}
@@ -314,8 +477,42 @@ func parseEntry(entry *zeroconf.ServiceEntry, selfID string) (PeerInfo, bool) {
 		Port:        entry.Port,
 		Addr:        net.JoinHostPort(ipStr, fmt.Sprintf("%d", entry.Port)),
 		Fingerprint: txt["fp"],
+		GroupHash:   peerGH,
+		JoinHash:    peerJH,
+		IsSameGroup: sameGroup,
 		LastSeen:    time.Now().Unix(),
 	}, true
+}
+
+func selectPeerIPv4(addrs []net.IP, localIP net.IP) string {
+	var local4 net.IP
+	if localIP != nil {
+		local4 = localIP.To4()
+	}
+	var firstPrivate, firstValid string
+	for _, ip := range addrs {
+		if ip == nil {
+			continue
+		}
+		ip4 := ip.To4()
+		if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+			continue
+		}
+		s := ip4.String()
+		if local4 != nil && ip4[0] == local4[0] && ip4[1] == local4[1] && ip4[2] == local4[2] {
+			return s
+		}
+		if firstPrivate == "" && isPrivateLANIP(ip4) {
+			firstPrivate = s
+		}
+		if firstValid == "" {
+			firstValid = s
+		}
+	}
+	if firstPrivate != "" {
+		return firstPrivate
+	}
+	return firstValid
 }
 
 func parseTXT(records []string) map[string]string {

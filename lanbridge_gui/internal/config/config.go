@@ -1,9 +1,14 @@
 package config
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
@@ -21,9 +26,54 @@ type AppConfig struct {
 	DeviceName     string `json:"device_name"`
 	Port           int    `json:"port"`
 	SaveDir        string `json:"save_dir"`
-	AutoAccept     bool   `json:"auto_accept"`
-	SpeedLimitMB   int    `json:"speed_limit_mb"`
+	AutoAccept        bool   `json:"auto_accept"`
+	AutoSyncClipboard bool   `json:"auto_sync_clipboard"`
+	SpeedLimitMB      int    `json:"speed_limit_mb"`
 	PreferredIface string `json:"preferred_iface"`
+	GroupID        string `json:"group_id"`
+}
+
+const joinCodeAlphabet = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+
+// GroupHash returns a domain-separated 12-char lowercase hex SHA-256 prefix
+// for the trimmed group ID, or "" when group ID is empty.
+func GroupHash(groupID string) string {
+	trimmed := strings.TrimSpace(groupID)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("lanbridge-group-v1:" + trimmed))
+	return hex.EncodeToString(sum[:6])
+}
+
+// NormalizeJoinCode trims and uppercases a temporary group join code.
+func NormalizeJoinCode(code string) string {
+	return strings.ToUpper(strings.TrimSpace(code))
+}
+
+// JoinHash returns a domain-separated 12-char lowercase hex SHA-256 prefix
+// for the normalized join code, or "" when empty.
+func JoinHash(code string) string {
+	norm := NormalizeJoinCode(code)
+	if norm == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("lanbridge-join-v1:" + norm))
+	return hex.EncodeToString(sum[:6])
+}
+
+// GenerateJoinCode creates a random high-entropy join code formatted as LB-XXXX-XXXX.
+func GenerateJoinCode() (string, error) {
+	buf := make([]byte, 8)
+	max := big.NewInt(int64(len(joinCodeAlphabet)))
+	for i := range buf {
+		n, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			return "", err
+		}
+		buf[i] = joinCodeAlphabet[n.Int64()]
+	}
+	return "LB-" + string(buf[:4]) + "-" + string(buf[4:]), nil
 }
 
 // Manager provides thread-safe access to AppConfig persistence.
@@ -63,6 +113,11 @@ func NewManager() (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	return NewManagerInDir(dir)
+}
+
+// NewManagerInDir initializes the config manager in a specified directory.
+func NewManagerInDir(dir string) (*Manager, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -113,6 +168,7 @@ func (m *Manager) Save(cfg AppConfig) error {
 	if cfg.SpeedLimitMB < 0 {
 		cfg.SpeedLimitMB = 0
 	}
+	cfg.GroupID = strings.TrimSpace(cfg.GroupID)
 
 	if err := os.MkdirAll(cfg.SaveDir, 0o755); err != nil {
 		return err
@@ -154,6 +210,10 @@ func (m *Manager) loadOrCreate() error {
 			}
 			if cfg.SpeedLimitMB < 0 {
 				cfg.SpeedLimitMB = 0
+				changed = true
+			}
+			if trimmed := strings.TrimSpace(cfg.GroupID); trimmed != cfg.GroupID {
+				cfg.GroupID = trimmed
 				changed = true
 			}
 			_ = os.MkdirAll(cfg.SaveDir, 0o755)

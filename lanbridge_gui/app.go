@@ -2,19 +2,30 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"lanbridge/internal/config"
 	lcrypto "lanbridge/internal/crypto"
 	"lanbridge/internal/discovery"
+	"lanbridge/internal/notify"
 	"lanbridge/internal/transfer"
+)
+
+const (
+	inviteTTL         = 10 * time.Minute
+	maxInviteFailures = 10
 )
 
 // LocalInfo provides local node metadata for the GUI sidebar card.
@@ -25,6 +36,21 @@ type LocalInfo struct {
 	IP          string `json:"ip"`
 	Port        int    `json:"port"`
 	Fingerprint string `json:"fingerprint"`
+	HasGroup    bool   `json:"has_group"`
+	GroupHash   string `json:"group_hash"`
+}
+
+// RefreshResult returns updated local node info and freshly discovered peers.
+type RefreshResult struct {
+	Local LocalInfo            `json:"local"`
+	Peers []discovery.PeerInfo `json:"peers"`
+}
+
+// InviteStatus describes the currently active temporary 10-minute group join code.
+type InviteStatus struct {
+	Active    bool   `json:"active"`
+	Code      string `json:"code"`
+	ExpiresAt int64  `json:"expires_at"`
 }
 
 // FilePreview describes a selected or dropped file/folder for the pending queue.
@@ -41,9 +67,20 @@ type App struct {
 	cfgMgr   *config.Manager
 	identity *lcrypto.TLSIdentity
 	disc     *discovery.Service
-	xferMgr  *transfer.Manager
-	server   *transfer.Server
-	client   *transfer.Client
+	xferMgr         *transfer.Manager
+	history         *transfer.HistoryStore
+	clipStore       *transfer.ClipboardStore
+	server          *transfer.Server
+	client          *transfer.Client
+	inviteMu        sync.Mutex
+	inviteCode      string
+	inviteExpiresAt time.Time
+	inviteFailures  int
+	inviteTimer     *time.Timer
+	clipMu          sync.Mutex
+	lastClipText    string
+	clipStopCh      chan struct{}
+	clipStopOnce    sync.Once
 }
 
 // NewApp creates an uninitialized App instance.
@@ -81,6 +118,13 @@ func (a *App) startup(ctx context.Context) {
 	a.identity = identity
 
 	a.xferMgr = transfer.NewManager(&wailsEventSink{ctx: ctx})
+	if history, err := transfer.NewHistoryStore(cfgMgr.Dir()); err == nil {
+		a.history = history
+		a.xferMgr.SetHistory(history)
+	}
+	if clipStore, err := transfer.NewClipboardStore(cfgMgr.Dir()); err == nil {
+		a.clipStore = clipStore
+	}
 
 	a.disc = discovery.NewService(
 		cfg.DeviceID,
@@ -88,10 +132,14 @@ func (a *App) startup(ctx context.Context) {
 		cfg.Port,
 		identity.ShortFP,
 		cfg.PreferredIface,
+		config.GroupHash(cfg.GroupID),
 		func(peers []discovery.PeerInfo) {
 			runtime.EventsEmit(ctx, "peers:updated", peers)
 		},
 	)
+	a.disc.SetOnNetworkChange(func() {
+		runtime.EventsEmit(ctx, "network:changed", a.GetLocalInfo())
+	})
 	if err := a.disc.Start(); err != nil {
 		runtime.EventsEmit(ctx, "transfer:error", transfer.ErrorEvent{
 			Message: fmt.Sprintf("启动 mDNS 服务发现失败: %v", err),
@@ -99,16 +147,38 @@ func (a *App) startup(ctx context.Context) {
 	}
 
 	a.server = transfer.NewServer(a.xferMgr, a.cfgMgr, a.identity, a.disc)
+	a.server.SetInviteValidator(a)
+	a.server.SetClipboardHandler(a.onClipboardReceived)
 	if err := a.server.Start(cfg.Port); err != nil {
 		runtime.EventsEmit(ctx, "transfer:error", transfer.ErrorEvent{
 			Message: fmt.Sprintf("启动 HTTPS 接收服务失败 (端口 %d): %v", cfg.Port, err),
 		})
 	}
 
-	a.client = transfer.NewClient(a.xferMgr, a.cfgMgr, a.identity)
+	a.client = transfer.NewClient(a.xferMgr, a.cfgMgr, a.identity, a.disc)
+
+	a.clipStopCh = make(chan struct{})
+	if curClip, err := runtime.ClipboardGetText(ctx); err == nil {
+		a.clipMu.Lock()
+		a.lastClipText = curClip
+		a.clipMu.Unlock()
+	}
+	go a.clipboardWatchLoop()
 }
 
 func (a *App) shutdown(_ context.Context) {
+	a.clipStopOnce.Do(func() {
+		if a.clipStopCh != nil {
+			close(a.clipStopCh)
+		}
+	})
+	a.inviteMu.Lock()
+	if a.inviteTimer != nil {
+		a.inviteTimer.Stop()
+		a.inviteTimer = nil
+	}
+	a.inviteMu.Unlock()
+
 	if a.disc != nil {
 		a.disc.Stop()
 	}
@@ -139,8 +209,16 @@ func (a *App) SaveConfig(cfg config.AppConfig) error {
 	}
 	updated := a.cfgMgr.Get()
 
-	if a.disc != nil && (old.DeviceName != updated.DeviceName || old.Port != updated.Port || old.PreferredIface != updated.PreferredIface) {
-		if err := a.disc.UpdateConfig(updated.DeviceName, updated.Port, updated.PreferredIface); err != nil {
+	if !old.AutoSyncClipboard && updated.AutoSyncClipboard && a.ctx != nil {
+		if curClip, err := runtime.ClipboardGetText(a.ctx); err == nil {
+			a.clipMu.Lock()
+			a.lastClipText = curClip
+			a.clipMu.Unlock()
+		}
+	}
+
+	if a.disc != nil && (old.DeviceName != updated.DeviceName || old.Port != updated.Port || old.PreferredIface != updated.PreferredIface || old.GroupID != updated.GroupID) {
+		if err := a.disc.UpdateConfig(updated.DeviceName, updated.Port, updated.PreferredIface, config.GroupHash(updated.GroupID), a.activeJoinHash()); err != nil {
 			return err
 		}
 	}
@@ -152,6 +230,212 @@ func (a *App) SaveConfig(cfg config.AppConfig) error {
 		}
 	}
 	return nil
+}
+
+func (a *App) activeJoinHash() string {
+	a.inviteMu.Lock()
+	defer a.inviteMu.Unlock()
+	if a.inviteCode == "" || time.Now().After(a.inviteExpiresAt) {
+		return ""
+	}
+	return config.JoinHash(a.inviteCode)
+}
+
+func (a *App) clearInviteLocked() {
+	if a.inviteTimer != nil {
+		a.inviteTimer.Stop()
+		a.inviteTimer = nil
+	}
+	a.inviteCode = ""
+	a.inviteExpiresAt = time.Time{}
+	a.inviteFailures = 0
+}
+
+// ValidateJoinCode checks whether code matches the active temporary 10-minute join code.
+func (a *App) ValidateJoinCode(code string) (string, bool) {
+	norm := config.NormalizeJoinCode(code)
+	if norm == "" || a.cfgMgr == nil {
+		return "", false
+	}
+
+	a.inviteMu.Lock()
+	if a.inviteCode == "" || time.Now().After(a.inviteExpiresAt) {
+		a.inviteMu.Unlock()
+		return "", false
+	}
+	matched := subtle.ConstantTimeCompare([]byte(norm), []byte(a.inviteCode)) == 1
+	if !matched {
+		a.inviteFailures++
+		tooMany := a.inviteFailures >= maxInviteFailures
+		if tooMany {
+			a.clearInviteLocked()
+		}
+		a.inviteMu.Unlock()
+		if tooMany {
+			go a.handleInviteExpired()
+		}
+		return "", false
+	}
+	a.inviteMu.Unlock()
+
+	gid := strings.TrimSpace(a.cfgMgr.Get().GroupID)
+	if gid == "" {
+		return "", false
+	}
+	return gid, true
+}
+
+// GetInviteStatus returns the current temporary 10-minute join code state.
+func (a *App) GetInviteStatus() InviteStatus {
+	a.inviteMu.Lock()
+	defer a.inviteMu.Unlock()
+	if a.inviteCode == "" || time.Now().After(a.inviteExpiresAt) {
+		return InviteStatus{Active: false}
+	}
+	return InviteStatus{
+		Active:    true,
+		Code:      a.inviteCode,
+		ExpiresAt: a.inviteExpiresAt.Unix(),
+	}
+}
+
+// CreateGroupInvite creates a permanent group ID (if not already in a group)
+// and generates a 10-minute random join code for other devices to join.
+func (a *App) CreateGroupInvite() (InviteStatus, error) {
+	if a.cfgMgr == nil {
+		return InviteStatus{}, fmt.Errorf("config manager not initialized")
+	}
+	cfg := a.cfgMgr.Get()
+	if strings.TrimSpace(cfg.GroupID) == "" {
+		cfg.GroupID = uuid.NewString()
+		if err := a.cfgMgr.Save(cfg); err != nil {
+			return InviteStatus{}, err
+		}
+		cfg = a.cfgMgr.Get()
+	}
+
+	code, err := config.GenerateJoinCode()
+	if err != nil {
+		return InviteStatus{}, err
+	}
+	exp := time.Now().Add(inviteTTL)
+
+	a.inviteMu.Lock()
+	a.clearInviteLocked()
+	a.inviteCode = code
+	a.inviteExpiresAt = exp
+	a.inviteTimer = time.AfterFunc(inviteTTL, a.handleInviteExpired)
+	a.inviteMu.Unlock()
+
+	if a.disc != nil {
+		if err := a.disc.UpdateConfig(cfg.DeviceName, cfg.Port, cfg.PreferredIface, config.GroupHash(cfg.GroupID), config.JoinHash(code)); err != nil {
+			return InviteStatus{}, err
+		}
+	}
+
+	return InviteStatus{
+		Active:    true,
+		Code:      code,
+		ExpiresAt: exp.Unix(),
+	}, nil
+}
+
+// JoinGroup locates the peer advertising the 10-minute join code, exchanges it
+// for the permanent group ID, and persists it locally.
+func (a *App) JoinGroup(code string) (LocalInfo, error) {
+	if a.cfgMgr == nil || a.client == nil || a.disc == nil {
+		return LocalInfo{}, fmt.Errorf("service not initialized")
+	}
+	norm := config.NormalizeJoinCode(code)
+	if norm == "" {
+		return LocalInfo{}, fmt.Errorf("请输入加入口令")
+	}
+
+	jh := config.JoinHash(norm)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var groupID string
+	if peer, found := a.disc.FindPeerByJoinHash(ctx, jh); found {
+		gid, err := a.client.JoinGroup(ctx, peer.Addr, norm)
+		if err != nil {
+			return LocalInfo{}, err
+		}
+		groupID = gid
+	} else {
+		var lastErr error
+		for _, p := range a.disc.GetPeers() {
+			if !p.Manual {
+				continue
+			}
+			gid, err := a.client.JoinGroup(ctx, p.Addr, norm)
+			if err == nil && gid != "" {
+				groupID = gid
+				break
+			}
+			if err != nil {
+				lastErr = err
+			}
+		}
+		if groupID == "" {
+			if lastErr != nil {
+				return LocalInfo{}, lastErr
+			}
+			return LocalInfo{}, fmt.Errorf("未在局域网找到对应口令的设备，请确认口令未过期且在同一局域网")
+		}
+	}
+
+	a.inviteMu.Lock()
+	a.clearInviteLocked()
+	a.inviteMu.Unlock()
+
+	cfg := a.cfgMgr.Get()
+	cfg.GroupID = groupID
+	if err := a.cfgMgr.Save(cfg); err != nil {
+		return LocalInfo{}, err
+	}
+	updated := a.cfgMgr.Get()
+	if err := a.disc.UpdateConfig(updated.DeviceName, updated.Port, updated.PreferredIface, config.GroupHash(updated.GroupID), ""); err != nil {
+		return LocalInfo{}, err
+	}
+	return a.GetLocalInfo(), nil
+}
+
+// LeaveGroup clears the local permanent group membership.
+func (a *App) LeaveGroup() (LocalInfo, error) {
+	if a.cfgMgr == nil {
+		return LocalInfo{}, fmt.Errorf("config manager not initialized")
+	}
+	a.inviteMu.Lock()
+	a.clearInviteLocked()
+	a.inviteMu.Unlock()
+
+	cfg := a.cfgMgr.Get()
+	cfg.GroupID = ""
+	if err := a.cfgMgr.Save(cfg); err != nil {
+		return LocalInfo{}, err
+	}
+	updated := a.cfgMgr.Get()
+	if a.disc != nil {
+		if err := a.disc.UpdateConfig(updated.DeviceName, updated.Port, updated.PreferredIface, "", ""); err != nil {
+			return LocalInfo{}, err
+		}
+	}
+	return a.GetLocalInfo(), nil
+}
+
+func (a *App) handleInviteExpired() {
+	a.inviteMu.Lock()
+	a.clearInviteLocked()
+	a.inviteMu.Unlock()
+
+	if a.cfgMgr != nil && a.disc != nil {
+		cfg := a.cfgMgr.Get()
+		_ = a.disc.UpdateConfig(cfg.DeviceName, cfg.Port, cfg.PreferredIface, config.GroupHash(cfg.GroupID), "")
+	}
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "invite:expired", InviteStatus{Active: false})
+	}
 }
 
 // GetNetworkInterfaces returns available physical IPv4 network interfaces.
@@ -170,6 +454,7 @@ func (a *App) GetLocalInfo() LocalInfo {
 	if a.identity != nil {
 		fp = a.identity.ShortFP
 	}
+	gh := config.GroupHash(cfg.GroupID)
 	return LocalInfo{
 		DeviceID:    cfg.DeviceID,
 		DeviceName:  cfg.DeviceName,
@@ -177,6 +462,8 @@ func (a *App) GetLocalInfo() LocalInfo {
 		IP:          ipStr,
 		Port:        cfg.Port,
 		Fingerprint: fp,
+		HasGroup:    gh != "",
+		GroupHash:   gh,
 	}
 }
 
@@ -244,12 +531,76 @@ func (a *App) StatPaths(paths []string) []FilePreview {
 	return out
 }
 
+// RefreshNetwork re-detects local network interfaces, restarts mDNS discovery,
+// and runs an immediate LAN scan to return updated local IP and peers.
+func (a *App) RefreshNetwork() (RefreshResult, error) {
+	if a.disc == nil {
+		return RefreshResult{Local: a.GetLocalInfo()}, fmt.Errorf("discovery service not initialized")
+	}
+	err := a.disc.Refresh()
+	return RefreshResult{
+		Local: a.GetLocalInfo(),
+		Peers: a.GetPeers(),
+	}, err
+}
+
 // SendFiles sends selected files/folders to targetAddr (IP:Port) and returns sessionID.
 func (a *App) SendFiles(targetAddr string, paths []string) (string, error) {
 	if a.client == nil {
 		return "", fmt.Errorf("transfer client not initialized")
 	}
 	return a.client.SendFiles(targetAddr, paths)
+}
+
+// RetryTransfer re-sends a failed/rejected/cancelled send session, resolving the
+// receiver's latest LAN address by PeerID if available.
+func (a *App) RetryTransfer(sessionID string) (string, error) {
+	if a.client == nil || a.xferMgr == nil {
+		return "", fmt.Errorf("transfer service not initialized")
+	}
+
+	var targetAddr, peerID string
+	var sourcePaths []string
+
+	if s, ok := a.xferMgr.GetSession(sessionID); ok {
+		if s.Direction == transfer.DirectionSend {
+			targetAddr = s.ReceiverAddr
+			if targetAddr == "" {
+				targetAddr = s.PeerAddr
+			}
+			peerID = s.PeerID
+			sourcePaths = append([]string(nil), s.SourcePaths...)
+		}
+	}
+
+	if len(sourcePaths) == 0 && a.history != nil {
+		for _, e := range a.history.List() {
+			if e.ID == sessionID && e.Direction == string(transfer.DirectionSend) {
+				targetAddr = e.ReceiverAddr
+				peerID = e.PeerID
+				sourcePaths = append([]string(nil), e.SourcePaths...)
+				break
+			}
+		}
+	}
+
+	if len(sourcePaths) == 0 {
+		return "", fmt.Errorf("未找到可重发的源文件记录")
+	}
+
+	if peerID != "" && a.disc != nil {
+		for _, p := range a.disc.GetPeers() {
+			if p.DeviceID == peerID && p.Addr != "" {
+				targetAddr = p.Addr
+				break
+			}
+		}
+	}
+
+	if targetAddr == "" {
+		return "", fmt.Errorf("未找到目标设备地址")
+	}
+	return a.client.SendFiles(targetAddr, sourcePaths)
 }
 
 // RespondIncoming accepts or rejects an incoming transfer request.
@@ -266,6 +617,196 @@ func (a *App) CancelTransfer(sessionID string) error {
 		return fmt.Errorf("transfer manager not initialized")
 	}
 	return a.xferMgr.CancelTransfer(sessionID)
+}
+
+// GetTransferHistory returns persisted transfer log entries (newest first).
+func (a *App) GetTransferHistory() []transfer.TransferLogEntry {
+	if a.history == nil {
+		return []transfer.TransferLogEntry{}
+	}
+	return a.history.List()
+}
+
+// ClearTransferHistory clears all persisted transfer log entries.
+func (a *App) ClearTransferHistory() error {
+	if a.history == nil {
+		return nil
+	}
+	if err := a.history.Clear(); err != nil {
+		return err
+	}
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "history:updated", []transfer.TransferLogEntry{})
+	}
+	return nil
+}
+
+// SendClipboardText sends text or a URL to targetAddr and records it in clipboard history.
+func (a *App) SendClipboardText(targetAddr, text string) (transfer.ClipboardEntry, error) {
+	if a.client == nil {
+		return transfer.ClipboardEntry{}, fmt.Errorf("transfer client not initialized")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	entry, err := a.client.SendClipboard(ctx, targetAddr, text, false)
+	if err != nil {
+		return transfer.ClipboardEntry{}, err
+	}
+	a.recordClipboardEntry(entry)
+	return entry, nil
+}
+
+// SendSystemClipboard reads the current OS clipboard text and sends it to targetAddr.
+func (a *App) SendSystemClipboard(targetAddr string) (transfer.ClipboardEntry, error) {
+	if a.ctx == nil {
+		return transfer.ClipboardEntry{}, fmt.Errorf("application context not ready")
+	}
+	text, err := runtime.ClipboardGetText(a.ctx)
+	if err != nil {
+		return transfer.ClipboardEntry{}, fmt.Errorf("读取系统剪贴板失败: %w", err)
+	}
+	if strings.TrimSpace(text) == "" {
+		return transfer.ClipboardEntry{}, fmt.Errorf("当前系统剪贴板没有文本内容")
+	}
+	return a.SendClipboardText(targetAddr, text)
+}
+
+// CopyTextToClipboard writes text to the OS clipboard while preventing auto-sync echo.
+func (a *App) CopyTextToClipboard(text string) error {
+	if a.ctx == nil {
+		return fmt.Errorf("application context not ready")
+	}
+	a.clipMu.Lock()
+	a.lastClipText = text
+	a.clipMu.Unlock()
+	return runtime.ClipboardSetText(a.ctx, text)
+}
+
+// OpenURL opens an http/https URL in the user's default browser.
+func (a *App) OpenURL(rawURL string) error {
+	if a.ctx == nil {
+		return fmt.Errorf("application context not ready")
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("无效的链接地址")
+	}
+	runtime.BrowserOpenURL(a.ctx, u.String())
+	return nil
+}
+
+// GetClipboardHistory returns persisted clipboard/text history entries (newest first).
+func (a *App) GetClipboardHistory() []transfer.ClipboardEntry {
+	if a.clipStore == nil {
+		return []transfer.ClipboardEntry{}
+	}
+	return a.clipStore.List()
+}
+
+// ClearClipboardHistory clears all persisted clipboard/text history entries.
+func (a *App) ClearClipboardHistory() error {
+	if a.clipStore == nil {
+		return nil
+	}
+	if err := a.clipStore.Clear(); err != nil {
+		return err
+	}
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "clipboard:updated", []transfer.ClipboardEntry{})
+	}
+	return nil
+}
+
+func (a *App) recordClipboardEntry(entry transfer.ClipboardEntry) {
+	if a.clipStore != nil {
+		_ = a.clipStore.Add(entry)
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "clipboard:updated", a.clipStore.List())
+		}
+	}
+}
+
+func (a *App) onClipboardReceived(entry transfer.ClipboardEntry) {
+	if entry.IsSameGroup && a.ctx != nil {
+		a.clipMu.Lock()
+		a.lastClipText = entry.Text
+		a.clipMu.Unlock()
+		if err := runtime.ClipboardSetText(a.ctx, entry.Text); err != nil {
+			entry.AutoCopied = false
+		}
+	}
+	a.recordClipboardEntry(entry)
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "clipboard:received", entry)
+	}
+
+	preview := truncateClipboardPreview(entry.Text, 60)
+	if entry.AutoCopied {
+		notify.Send("已同步剪贴板", fmt.Sprintf("来自 %s：%s", entry.SenderName, preview))
+	} else {
+		notify.Send("收到文本/链接", fmt.Sprintf("来自 %s：%s", entry.SenderName, preview))
+	}
+}
+
+func (a *App) clipboardWatchLoop() {
+	ticker := time.NewTicker(1200 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-a.clipStopCh:
+			return
+		case <-ticker.C:
+			if a.cfgMgr == nil || a.disc == nil || a.client == nil || a.ctx == nil {
+				continue
+			}
+			cfg := a.cfgMgr.Get()
+			if !cfg.AutoSyncClipboard || strings.TrimSpace(cfg.GroupID) == "" {
+				continue
+			}
+			var targets []string
+			for _, p := range a.disc.GetPeers() {
+				if p.IsSameGroup {
+					targets = append(targets, p.Addr)
+				}
+			}
+			if len(targets) == 0 {
+				continue
+			}
+			cur, err := runtime.ClipboardGetText(a.ctx)
+			if err != nil || strings.TrimSpace(cur) == "" || len(cur) > 1024*1024 {
+				continue
+			}
+			a.clipMu.Lock()
+			if cur == a.lastClipText {
+				a.clipMu.Unlock()
+				continue
+			}
+			a.lastClipText = cur
+			a.clipMu.Unlock()
+
+			for _, addr := range targets {
+				targetAddr := addr
+				text := cur
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					if entry, err := a.client.SendClipboard(ctx, targetAddr, text, true); err == nil {
+						a.recordClipboardEntry(entry)
+					}
+				}()
+			}
+		}
+	}
+}
+
+func truncateClipboardPreview(s string, maxRunes int) string {
+	collapsed := strings.Join(strings.Fields(s), " ")
+	runes := []rune(collapsed)
+	if len(runes) <= maxRunes {
+		return collapsed
+	}
+	return string(runes[:maxRunes]) + "..."
 }
 
 // OpenSaveFolder opens the OS file manager at the saved file's directory.
@@ -305,12 +846,41 @@ type wailsEventSink struct {
 
 func (s *wailsEventSink) OnIncoming(ev transfer.IncomingTransferEvent) {
 	runtime.EventsEmit(s.ctx, "transfer:incoming", ev)
+	title := "收到文件传输请求"
+	if ev.AutoAccepted {
+		title = "正在自动接收文件"
+	}
+	notify.Send(title, fmt.Sprintf("来自 %s · %d 个文件 (%s)", ev.SenderName, ev.FileCount, formatNotifyBytes(ev.TotalSize)))
 }
 
 func (s *wailsEventSink) OnProgress(ev transfer.ProgressEvent) {
 	runtime.EventsEmit(s.ctx, "transfer:progress", ev)
+	if ev.Direction == transfer.DirectionReceive && ev.Status == transfer.StatusCompleted {
+		notify.Send("文件接收完成", fmt.Sprintf("已接收来自 %s 的 %d 个文件 (%s)", ev.SenderName, ev.FileCount, formatNotifyBytes(ev.TotalBytes)))
+	}
 }
 
 func (s *wailsEventSink) OnError(ev transfer.ErrorEvent) {
 	runtime.EventsEmit(s.ctx, "transfer:error", ev)
+}
+
+func (s *wailsEventSink) OnHistoryUpdated(entries []transfer.TransferLogEntry) {
+	runtime.EventsEmit(s.ctx, "history:updated", entries)
+}
+
+func formatNotifyBytes(b int64) string {
+	if b <= 0 {
+		return "0 B"
+	}
+	units := []string{"B", "KB", "MB", "GB", "TB"}
+	val := float64(b)
+	idx := 0
+	for val >= 1024 && idx < len(units)-1 {
+		val /= 1024
+		idx++
+	}
+	if idx == 0 {
+		return fmt.Sprintf("%d B", b)
+	}
+	return fmt.Sprintf("%.1f %s", val, units[idx])
 }

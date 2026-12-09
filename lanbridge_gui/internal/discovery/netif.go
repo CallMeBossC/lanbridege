@@ -3,6 +3,7 @@ package discovery
 import (
 	"errors"
 	"net"
+	"sort"
 	"strings"
 )
 
@@ -58,6 +59,37 @@ func SelectBestInterface(preferred string) (IfaceCandidate, error) {
 		}
 	}
 	return candidates[0], nil
+}
+
+// PreferredLocalIPv4 returns the best local physical IPv4 address, or nil if unavailable.
+func PreferredLocalIPv4(preferred string) net.IP {
+	cand, err := SelectBestInterface(preferred)
+	if err != nil {
+		return nil
+	}
+	return cand.IPv4
+}
+
+// ActiveIPv4Signature returns a stable sorted comma-joined list of active physical IPv4 addresses.
+func ActiveIPv4Signature(preferred string) string {
+	candidates := findPhysicalCandidates()
+	if len(candidates) == 0 {
+		return ""
+	}
+	ips := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if preferred != "" && c.Interface.Name != preferred {
+			continue
+		}
+		ips = append(ips, c.IPv4.String())
+	}
+	if len(ips) == 0 && preferred != "" {
+		for _, c := range candidates {
+			ips = append(ips, c.IPv4.String())
+		}
+	}
+	sort.Strings(ips)
+	return strings.Join(ips, ",")
 }
 
 // SelectedInterfaces returns a slice containing the preferred physical interface
