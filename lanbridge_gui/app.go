@@ -85,6 +85,9 @@ type App struct {
 	clipStopCh       chan struct{}
 	clipStopOnce     sync.Once
 	wailsNotifyReady bool
+	popupMu          sync.Mutex
+	popupTimer       *time.Timer
+	shuttingDown     bool
 }
 
 // NewApp creates an uninitialized App instance.
@@ -101,8 +104,7 @@ func (a *App) startup(ctx context.Context) {
 			_, _ = runtime.RequestNotificationAuthorization(ctx)
 		}()
 		runtime.OnNotificationResponse(ctx, func(_ runtime.NotificationResult) {
-			runtime.WindowUnminimise(ctx)
-			runtime.WindowShow(ctx)
+			a.bringWindowToFront()
 		})
 	}
 
@@ -125,7 +127,11 @@ func (a *App) startup(ctx context.Context) {
 	}
 	a.identity = identity
 
-	a.xferMgr = transfer.NewManager(&wailsEventSink{ctx: ctx, notifyFn: a.sendSystemNotification})
+	a.xferMgr = transfer.NewManager(&wailsEventSink{
+		ctx:      ctx,
+		notifyFn: a.sendSystemNotification,
+		popupFn:  a.handleIncomingPopup,
+	})
 	if history, err := transfer.NewHistoryStore(cfgMgr.Dir()); err == nil {
 		a.history = history
 		a.xferMgr.SetHistory(history)
@@ -175,6 +181,14 @@ func (a *App) startup(ctx context.Context) {
 }
 
 func (a *App) shutdown(_ context.Context) {
+	a.popupMu.Lock()
+	a.shuttingDown = true
+	if a.popupTimer != nil {
+		a.popupTimer.Stop()
+		a.popupTimer = nil
+	}
+	a.popupMu.Unlock()
+
 	if a.wailsNotifyReady && a.ctx != nil {
 		runtime.CleanupNotifications(a.ctx)
 	}
@@ -855,6 +869,63 @@ func (a *App) sendSystemNotification(title, body string) {
 	}()
 }
 
+func (a *App) handleIncomingPopup() {
+	if a.cfgMgr != nil && !a.cfgMgr.Get().AutoPopup {
+		return
+	}
+	a.bringWindowToFront()
+}
+
+func (a *App) bringWindowToFront() {
+	a.popupMu.Lock()
+	if a.shuttingDown || a.ctx == nil {
+		a.popupMu.Unlock()
+		return
+	}
+	ctx := a.ctx
+	a.popupMu.Unlock()
+
+	go func() {
+		a.popupMu.Lock()
+		if a.shuttingDown || a.ctx == nil {
+			a.popupMu.Unlock()
+			return
+		}
+		a.popupMu.Unlock()
+
+		if runtime.WindowIsMinimised(ctx) {
+			runtime.WindowUnminimise(ctx)
+		}
+		runtime.Show(ctx)
+		runtime.WindowShow(ctx)
+
+		if !runtime.WindowIsFullscreen(ctx) {
+			runtime.WindowSetAlwaysOnTop(ctx, true)
+			a.popupMu.Lock()
+			if a.shuttingDown {
+				a.popupMu.Unlock()
+				return
+			}
+			if a.popupTimer != nil {
+				a.popupTimer.Stop()
+			}
+			a.popupTimer = time.AfterFunc(250*time.Millisecond, func() {
+				a.popupMu.Lock()
+				if a.shuttingDown || a.ctx == nil {
+					a.popupTimer = nil
+					a.popupMu.Unlock()
+					return
+				}
+				c := a.ctx
+				a.popupTimer = nil
+				a.popupMu.Unlock()
+				runtime.WindowSetAlwaysOnTop(c, false)
+			})
+			a.popupMu.Unlock()
+		}
+	}()
+}
+
 func (a *App) clipboardWatchLoop() {
 	ticker := time.NewTicker(1200 * time.Millisecond)
 	defer ticker.Stop()
@@ -963,10 +1034,45 @@ func openOSPath(target, dir string) error {
 type wailsEventSink struct {
 	ctx      context.Context
 	notifyFn func(title, body string)
+	popupFn  func()
 }
 
 func (s *wailsEventSink) OnIncoming(ev transfer.IncomingTransferEvent) {
 	runtime.EventsEmit(s.ctx, "transfer:incoming", ev)
+	if s.popupFn != nil {
+		s.popupFn()
+	}
+	title, body := formatIncomingNotification(ev)
+	if s.notifyFn != nil {
+		s.notifyFn(title, body)
+	} else {
+		notify.Send(title, body)
+	}
+}
+
+func (s *wailsEventSink) OnProgress(ev transfer.ProgressEvent) {
+	runtime.EventsEmit(s.ctx, "transfer:progress", ev)
+	if ev.Direction == transfer.DirectionReceive && ev.Status == transfer.StatusCompleted {
+		title, body := formatCompletedNotification(ev)
+		if s.notifyFn != nil {
+			s.notifyFn(title, body)
+		} else {
+			notify.Send(title, body)
+		}
+	}
+}
+
+func formatNotifyTime(unixSec int64) string {
+	var t time.Time
+	if unixSec > 0 {
+		t = time.Unix(unixSec, 0).Local()
+	} else {
+		t = time.Now()
+	}
+	return t.Format("2006-01-02 15:04:05")
+}
+
+func formatIncomingNotification(ev transfer.IncomingTransferEvent) (string, string) {
 	title := "LANBridge · 收到文件传输请求"
 	if ev.AutoAccepted {
 		title = "LANBridge · 正在自动接收文件"
@@ -980,32 +1086,21 @@ func (s *wailsEventSink) OnIncoming(ev transfer.IncomingTransferEvent) {
 			fileDesc = fmt.Sprintf("%s 等 %d 个文件", firstName, ev.FileCount)
 		}
 	}
-	body := fmt.Sprintf("来自 %s · %s (%s)", ev.SenderName, fileDesc, formatNotifyBytes(ev.TotalSize))
-	if s.notifyFn != nil {
-		s.notifyFn(title, body)
-	} else {
-		notify.Send(title, body)
-	}
+	body := fmt.Sprintf("来自 %s · %s (%s) · 发送时间 %s", ev.SenderName, fileDesc, formatNotifyBytes(ev.TotalSize), formatNotifyTime(ev.StartedAt))
+	return title, body
 }
 
-func (s *wailsEventSink) OnProgress(ev transfer.ProgressEvent) {
-	runtime.EventsEmit(s.ctx, "transfer:progress", ev)
-	if ev.Direction == transfer.DirectionReceive && ev.Status == transfer.StatusCompleted {
-		fileDesc := fmt.Sprintf("%d 个文件", ev.FileCount)
-		if ev.FileName != "" {
-			if ev.FileCount <= 1 {
-				fileDesc = ev.FileName
-			} else {
-				fileDesc = fmt.Sprintf("%s 等 %d 个文件", ev.FileName, ev.FileCount)
-			}
-		}
-		body := fmt.Sprintf("已接收来自 %s 的 %s (%s)", ev.SenderName, fileDesc, formatNotifyBytes(ev.TotalBytes))
-		if s.notifyFn != nil {
-			s.notifyFn("LANBridge · 文件接收完成", body)
+func formatCompletedNotification(ev transfer.ProgressEvent) (string, string) {
+	fileDesc := fmt.Sprintf("%d 个文件", ev.FileCount)
+	if ev.FileName != "" {
+		if ev.FileCount <= 1 {
+			fileDesc = ev.FileName
 		} else {
-			notify.Send("LANBridge · 文件接收完成", body)
+			fileDesc = fmt.Sprintf("%s 等 %d 个文件", ev.FileName, ev.FileCount)
 		}
 	}
+	body := fmt.Sprintf("已接收来自 %s 的 %s (%s) · 发送时间 %s", ev.SenderName, fileDesc, formatNotifyBytes(ev.TotalBytes), formatNotifyTime(ev.StartedAt))
+	return "LANBridge · 文件接收完成", body
 }
 
 func (s *wailsEventSink) OnError(ev transfer.ErrorEvent) {

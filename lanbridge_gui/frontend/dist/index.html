@@ -17,7 +17,14 @@
             <span>LANBridge</span>
           </div>
           <div class="local-card-actions">
-            <button id="btn-refresh-network" class="icon-btn" title="刷新本机 IP 与局域网设备" aria-label="刷新网络">🔄</button>
+            <button id="btn-refresh-network" class="icon-btn" title="刷新本机 IP 与局域网设备" aria-label="刷新网络">
+              <svg class="refresh-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+                <path d="M21 3v5h-5" />
+                <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+                <path d="M8 16H3v5" />
+              </svg>
+            </button>
             <button id="theme-toggle" class="icon-btn" title="切换浅色/深色主题" aria-label="切换主题">🌓</button>
           </div>
         </div>
@@ -34,7 +41,14 @@
       <div class="peers-header">
         <span>局域网在线设备</span>
         <div class="peers-header-right">
-          <button id="btn-refresh-peers" class="icon-btn" title="重新搜索局域网设备" aria-label="刷新设备列表">🔄</button>
+          <button id="btn-refresh-peers" class="icon-btn" title="重新搜索局域网设备" aria-label="刷新设备列表">
+            <svg class="refresh-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+              <path d="M21 3v5h-5" />
+              <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+              <path d="M8 16H3v5" />
+            </svg>
+          </button>
           <button id="btn-filter-mine" class="filter-chip hidden" title="切换仅显示同分组设备">仅看我的</button>
           <span id="peer-count" class="count-pill">0</span>
         </div>
@@ -47,7 +61,7 @@
       <div class="sidebar-footer">
         <button id="btn-manual-ip" class="btn btn-secondary btn-block">手动连接 IP</button>
         <button id="btn-settings" class="btn btn-ghost btn-block">设置</button>
-        <button id="app-version" class="app-version-btn" type="button" title="点击检查更新">v1.0.2</button>
+        <button id="app-version" class="app-version-btn" type="button" title="点击检查更新">v1.0.3</button>
       </div>
     </aside>
 
@@ -140,6 +154,10 @@
           <span id="inc-sender" class="info-val">-</span>
         </div>
         <div class="info-row">
+          <span class="info-label">发送时间</span>
+          <span id="inc-time" class="info-val mono">-</span>
+        </div>
+        <div class="info-row">
           <span class="info-label">文件数量 / 总大小</span>
           <span id="inc-stats" class="info-val">-</span>
         </div>
@@ -227,6 +245,10 @@
           <label class="field-label" for="cfg-auto-accept">自动接收（免弹窗确认）</label>
           <input id="cfg-auto-accept" type="checkbox" />
         </div>
+        <div class="field field-switch">
+          <label class="field-label" for="cfg-auto-popup">收到文件传输时自动弹出窗口</label>
+          <input id="cfg-auto-popup" type="checkbox" />
+        </div>
         <div class="field">
           <div class="field-switch">
             <label class="field-label" for="cfg-auto-sync-clipboard">同分组自动同步系统剪贴板</label>
@@ -237,7 +259,7 @@
         <div class="field">
           <label class="field-label">版本与更新</label>
           <div class="update-row">
-            <span id="cfg-current-version" class="update-cur-ver">当前版本：v1.0.2</span>
+            <span id="cfg-current-version" class="update-cur-ver">当前版本：v1.0.3</span>
             <button id="btn-check-update" type="button" class="btn btn-secondary btn-sm">检查更新</button>
           </div>
           <div id="update-status-text" class="field-hint"></div>

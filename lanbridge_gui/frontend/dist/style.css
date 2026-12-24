@@ -121,12 +121,26 @@ html, body {
   background: transparent;
   cursor: pointer;
   font-size: 15px;
-  padding: 2px 6px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
   border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  color: var(--text-muted);
+  transition: background 0.15s ease, color 0.15s ease;
 }
 
 .icon-btn:hover {
   background: var(--bg-hover);
+  color: var(--text-main);
+}
+
+.icon-btn:disabled {
+  cursor: default;
+  opacity: 0.75;
 }
 
 .local-card-actions {
@@ -135,7 +149,15 @@ html, body {
   gap: 2px;
 }
 
-.icon-btn.spinning {
+.refresh-icon {
+  width: 15px;
+  height: 15px;
+  display: block;
+  flex-shrink: 0;
+  transform-origin: center;
+}
+
+.icon-btn.spinning .refresh-icon {
   animation: spin 0.8s linear infinite;
 }
 

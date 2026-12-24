@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -77,5 +79,54 @@ func TestManagerGroupIDPersistence(t *testing.T) {
 	}
 	if got := mgr2.Get().GroupID; got != "550e8400-e29b-41d4-a716-446655440000" {
 		t.Fatalf("expected persisted GroupID %q, got %q", "550e8400-e29b-41d4-a716-446655440000", got)
+	}
+}
+
+func TestAutoPopupDefaultAndMigration(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	// Newly initialized config defaults AutoPopup to true.
+	newDir := t.TempDir()
+	mgr, err := NewManagerInDir(newDir)
+	if err != nil {
+		t.Fatalf("NewManagerInDir failed: %v", err)
+	}
+	if !mgr.Get().AutoPopup {
+		t.Fatalf("expected new config AutoPopup=true, got false")
+	}
+
+	// Legacy config lacking "auto_popup" migrates to AutoPopup=true.
+	legacyDir := t.TempDir()
+	legacyJSON := `{
+  "device_id": "legacy-id",
+  "device_name": "Legacy-PC",
+  "port": 53317,
+  "save_dir": "` + filepath.ToSlash(t.TempDir()) + `",
+  "auto_accept": false,
+  "speed_limit_mb": 0
+}`
+	if err := os.WriteFile(filepath.Join(legacyDir, ConfigFileName), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy config failed: %v", err)
+	}
+	legacyMgr, err := NewManagerInDir(legacyDir)
+	if err != nil {
+		t.Fatalf("NewManagerInDir(legacy) failed: %v", err)
+	}
+	if !legacyMgr.Get().AutoPopup {
+		t.Fatalf("expected migrated legacy config AutoPopup=true, got false")
+	}
+
+	// Explicit AutoPopup=false persists across reload.
+	cfg := legacyMgr.Get()
+	cfg.AutoPopup = false
+	if err := legacyMgr.Save(cfg); err != nil {
+		t.Fatalf("Save(AutoPopup=false) failed: %v", err)
+	}
+	reloaded, err := NewManagerInDir(legacyDir)
+	if err != nil {
+		t.Fatalf("reload legacyMgr failed: %v", err)
+	}
+	if reloaded.Get().AutoPopup {
+		t.Fatalf("expected persisted AutoPopup=false, got true")
 	}
 }

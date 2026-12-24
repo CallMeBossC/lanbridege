@@ -62,6 +62,7 @@
 
     modalIncoming: document.getElementById("modal-incoming"),
     incSender: document.getElementById("inc-sender"),
+    incTime: document.getElementById("inc-time"),
     incStats: document.getElementById("inc-stats"),
     incFp: document.getElementById("inc-fp"),
     incFilesList: document.getElementById("inc-files-list"),
@@ -84,6 +85,7 @@
     cfgSpeedLimit: document.getElementById("cfg-speed-limit"),
     cfgIface: document.getElementById("cfg-iface"),
     cfgAutoAccept: document.getElementById("cfg-auto-accept"),
+    cfgAutoPopup: document.getElementById("cfg-auto-popup"),
     cfgAutoSyncClipboard: document.getElementById("cfg-auto-sync-clipboard"),
     appVersionBtn: document.getElementById("app-version"),
     cfgCurrentVersion: document.getElementById("cfg-current-version"),
@@ -1060,6 +1062,9 @@
       els.cfgSaveDir.value = cfg.save_dir || "";
       els.cfgSpeedLimit.value = String(cfg.speed_limit_mb ?? 0);
       els.cfgAutoAccept.checked = Boolean(cfg.auto_accept);
+      if (els.cfgAutoPopup) {
+        els.cfgAutoPopup.checked = cfg.auto_popup !== false;
+      }
       if (els.cfgAutoSyncClipboard) {
         els.cfgAutoSyncClipboard.checked = Boolean(cfg.auto_sync_clipboard);
       }
@@ -1242,6 +1247,7 @@
         speed_limit_mb: Math.max(0, parseInt(els.cfgSpeedLimit.value || "0", 10) || 0),
         preferred_iface: els.cfgIface.value,
         auto_accept: els.cfgAutoAccept.checked,
+        auto_popup: Boolean(els.cfgAutoPopup?.checked),
         auto_sync_clipboard: Boolean(els.cfgAutoSyncClipboard?.checked),
       };
       await app.SaveConfig(updated);
@@ -1332,13 +1338,17 @@
 
       const senderLabel = ev.sender_name || ev.sender_id;
       const senderFull = ev.is_same_group ? `${senderLabel}（我的设备）` : senderLabel;
-      showToast(`📩 收到来自 ${senderFull} 的文件（${ev.file_count} 个，${formatBytes(ev.total_size)}）`, "info");
+      const sentTimeText = formatDateTime(ev.started_at || Math.floor(Date.now() / 1000));
+      showToast(`📩 收到来自 ${senderFull} 的文件（${ev.file_count} 个，${formatBytes(ev.total_size)}）· 发送时间 ${sentTimeText}`, "info");
 
       if (ev.auto_accepted) {
         return;
       }
       state.incomingSessionId = ev.session_id;
       els.incSender.textContent = senderFull;
+      if (els.incTime) {
+        els.incTime.textContent = sentTimeText;
+      }
       els.incStats.textContent = `${ev.file_count} 个文件 · ${formatBytes(ev.total_size)}`;
       els.incFp.textContent = ev.fingerprint || "未知";
       els.incFilesList.innerHTML = "";
@@ -1394,7 +1404,8 @@
       }
       state.tasks.set(ev.session_id, ev);
       if (prev && prev.status !== "completed" && ev.status === "completed") {
-        showToast(`${ev.file_name || "文件"} 传输完成`, "success");
+        const timeSuffix = ev.started_at ? ` · ${formatDateTime(ev.started_at)}` : "";
+        showToast(`${ev.file_name || "文件"} 传输完成${timeSuffix}`, "success");
       }
       renderTasks();
     });

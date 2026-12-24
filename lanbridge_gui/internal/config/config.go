@@ -25,8 +25,9 @@ type AppConfig struct {
 	DeviceID       string `json:"device_id"`
 	DeviceName     string `json:"device_name"`
 	Port           int    `json:"port"`
-	SaveDir        string `json:"save_dir"`
+	SaveDir           string `json:"save_dir"`
 	AutoAccept        bool   `json:"auto_accept"`
+	AutoPopup         bool   `json:"auto_popup"`
 	AutoSyncClipboard bool   `json:"auto_sync_clipboard"`
 	SpeedLimitMB      int    `json:"speed_limit_mb"`
 	PreferredIface string `json:"preferred_iface"`
@@ -192,6 +193,13 @@ func (m *Manager) loadOrCreate() error {
 		var cfg AppConfig
 		if jerr := json.Unmarshal(data, &cfg); jerr == nil {
 			changed := false
+			var raw map[string]json.RawMessage
+			if rerr := json.Unmarshal(data, &raw); rerr == nil {
+				if _, exists := raw["auto_popup"]; !exists {
+					cfg.AutoPopup = true
+					changed = true
+				}
+			}
 			if cfg.DeviceID == "" {
 				cfg.DeviceID = uuid.NewString()
 				changed = true
@@ -231,6 +239,7 @@ func (m *Manager) loadOrCreate() error {
 		Port:           DefaultPort,
 		SaveDir:        DefaultSaveDir(),
 		AutoAccept:     false,
+		AutoPopup:      true,
 		SpeedLimitMB:   0,
 		PreferredIface: "",
 	}
