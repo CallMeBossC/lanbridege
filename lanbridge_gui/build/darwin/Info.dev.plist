@@ -64,5 +64,11 @@
             <key>NSAllowsLocalNetworking</key>
             <true/>
         </dict>
+        <key>NSLocalNetworkUsageDescription</key>
+        <string>LANBridge 需要访问本地网络以发现同一局域网内的设备并传输文件与剪贴板内容。</string>
+        <key>NSBonjourServices</key>
+        <array>
+            <string>_lanbridge._tcp</string>
+        </array>
     </dict>
 </plist>

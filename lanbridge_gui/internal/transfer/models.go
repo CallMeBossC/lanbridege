@@ -67,6 +67,17 @@ type GroupJoinResponse struct {
 	GroupID string `json:"group_id"`
 }
 
+// PingResponse is returned by GET /api/v1/p2p/ping for active liveness and metadata refresh.
+type PingResponse struct {
+	DeviceID    string `json:"device_id"`
+	DeviceName  string `json:"device_name"`
+	OS          string `json:"os"`
+	Port        int    `json:"port"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	GroupHash   string `json:"group_hash,omitempty"`
+	JoinHash    string `json:"join_hash,omitempty"`
+}
+
 // ClipboardSendRequest is sent by a peer to share text or URLs.
 type ClipboardSendRequest struct {
 	SenderID   string `json:"sender_id"`

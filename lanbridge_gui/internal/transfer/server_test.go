@@ -5,9 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"testing"
+	"time"
 
 	"lanbridge/internal/config"
+	lcrypto "lanbridge/internal/crypto"
+	"lanbridge/internal/discovery"
 )
 
 type recordingEventSink struct {
@@ -141,5 +145,113 @@ func TestHandleGroupJoin(t *testing.T) {
 	srv.handleGroupJoin(recBad, httptest.NewRequest(http.MethodPost, "/api/v1/p2p/group/join", bytes.NewReader(rawBad)))
 	if recBad.Code != http.StatusForbidden {
 		t.Fatalf("invalid join status = %d, want 403", recBad.Code)
+	}
+}
+
+func TestHandlePing(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfgDir := t.TempDir()
+	cfgMgr, err := config.NewManagerInDir(cfgDir)
+	if err != nil {
+		t.Fatalf("NewManagerInDir failed: %v", err)
+	}
+	cfg := cfgMgr.Get()
+	cfg.DeviceID = "srv-id-1"
+	cfg.DeviceName = "MyDesktop"
+	cfg.Port = 54321
+	cfg.GroupID = "group-abc"
+	cfg.SaveDir = t.TempDir()
+	if err := cfgMgr.Save(cfg); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	identity, err := lcrypto.LoadOrCreateIdentity(cfgDir, cfg.DeviceID)
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity failed: %v", err)
+	}
+
+	disc := discovery.NewService(cfg.DeviceID, cfg.DeviceName, cfg.Port, identity.ShortFP, "", config.GroupHash(cfg.GroupID), nil)
+	if err := disc.UpdateConfig(cfg.DeviceName, cfg.Port, "", config.GroupHash(cfg.GroupID), "joinhash1234"); err != nil {
+		t.Logf("UpdateConfig mdns warning (ok in test): %v", err)
+	}
+	defer disc.Stop()
+
+	mgr := NewManager(&recordingEventSink{})
+	defer mgr.Stop()
+	srv := NewServer(mgr, cfgMgr, identity, disc)
+
+	rec := httptest.NewRecorder()
+	srv.handlePing(rec, httptest.NewRequest(http.MethodGet, "/api/v1/p2p/ping", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var resp PingResponse
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if resp.DeviceID != "srv-id-1" || resp.DeviceName != "MyDesktop" || resp.OS != runtime.GOOS || resp.Port != 54321 {
+		t.Fatalf("unexpected ping metadata: %+v", resp)
+	}
+	if resp.Fingerprint != identity.ShortFP || resp.GroupHash != config.GroupHash(cfg.GroupID) || resp.JoinHash != "joinhash1234" {
+		t.Fatalf("unexpected ping hashes/fp: %+v", resp)
+	}
+}
+
+func TestHandlePrepareAndClipboardTouchPeer(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfgMgr, err := config.NewManagerInDir(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewManagerInDir failed: %v", err)
+	}
+	cfg := cfgMgr.Get()
+	cfg.SaveDir = t.TempDir()
+	if err := cfgMgr.Save(cfg); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	disc := discovery.NewService("self", "Self", 53317, "fp", "", "", nil)
+	defer disc.Stop()
+	peer := disc.AddManualPeer("192.168.1.90:53317", "Sender")
+	initialSeen := peer.LastSeen
+
+	mgr := NewManager(&recordingEventSink{})
+	defer mgr.Stop()
+	srv := NewServer(mgr, cfgMgr, nil, disc)
+
+	time.Sleep(1100 * time.Millisecond)
+
+	prepBody, _ := json.Marshal(PrepareRequest{
+		SenderID:   peer.DeviceID,
+		SenderName: "Sender",
+		Files:      []FileMeta{{FileID: "f1", RelativePath: "a.txt", Size: 1, SHA256: "abc"}},
+	})
+	rec1 := httptest.NewRecorder()
+	srv.handlePrepare(rec1, httptest.NewRequest(http.MethodPost, "/api/v1/p2p/prepare", bytes.NewReader(prepBody)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("handlePrepare status = %d, want 200", rec1.Code)
+	}
+
+	peersAfterPrep := disc.GetPeers()
+	if len(peersAfterPrep) != 1 || peersAfterPrep[0].LastSeen <= initialSeen {
+		t.Fatalf("expected handlePrepare to refresh LastSeen (> %d), got %+v", initialSeen, peersAfterPrep)
+	}
+	seenAfterPrep := peersAfterPrep[0].LastSeen
+
+	time.Sleep(1100 * time.Millisecond)
+
+	clipBody, _ := json.Marshal(ClipboardSendRequest{
+		SenderID:   peer.DeviceID,
+		SenderName: "Sender",
+		Text:       "hello touch",
+	})
+	rec2 := httptest.NewRecorder()
+	srv.handleClipboard(rec2, httptest.NewRequest(http.MethodPost, "/api/v1/p2p/clipboard", bytes.NewReader(clipBody)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("handleClipboard status = %d, want 200", rec2.Code)
+	}
+
+	peersAfterClip := disc.GetPeers()
+	if len(peersAfterClip) != 1 || peersAfterClip[0].LastSeen <= seenAfterPrep {
+		t.Fatalf("expected handleClipboard to refresh LastSeen (> %d), got %+v", seenAfterPrep, peersAfterClip)
 	}
 }

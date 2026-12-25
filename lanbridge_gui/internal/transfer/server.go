@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -66,6 +67,7 @@ func NewServer(mgr *Manager, cfgMgr *config.Manager, identity *lcrypto.TLSIdenti
 // Start binds 0.0.0.0:<port> and serves P2P HTTPS endpoints.
 func (s *Server) Start(port int) error {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/p2p/ping", s.handlePing)
 	mux.HandleFunc("POST /api/v1/p2p/prepare", s.handlePrepare)
 	mux.HandleFunc("GET /api/v1/p2p/session/{session_id}/status", s.handleStatus)
 	mux.HandleFunc("POST /api/v1/p2p/upload", s.handleUpload)
@@ -118,6 +120,9 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.disc != nil && req.SenderID != "" {
+		s.disc.TouchPeer(req.SenderID)
+	}
 	cfg := s.cfgMgr.Get()
 	localGH := config.GroupHash(cfg.GroupID)
 	isSameGroup := localGH != "" && subtle.ConstantTimeCompare([]byte(req.GroupHash), []byte(localGH)) == 1
@@ -356,6 +361,27 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+func (s *Server) handlePing(w http.ResponseWriter, _ *http.Request) {
+	cfg := s.cfgMgr.Get()
+	fp := ""
+	if s.identity != nil {
+		fp = s.identity.ShortFP
+	}
+	jh := ""
+	if s.disc != nil {
+		jh = s.disc.ActiveJoinHash()
+	}
+	writeJSON(w, http.StatusOK, PingResponse{
+		DeviceID:    cfg.DeviceID,
+		DeviceName:  cfg.DeviceName,
+		OS:          runtime.GOOS,
+		Port:        cfg.Port,
+		Fingerprint: fp,
+		GroupHash:   config.GroupHash(cfg.GroupID),
+		JoinHash:    jh,
+	})
+}
+
 func (s *Server) handleGroupJoin(w http.ResponseWriter, r *http.Request) {
 	if s.inviteValidator == nil {
 		http.Error(w, "当前未开启加入口令", http.StatusForbidden)
@@ -379,6 +405,9 @@ func (s *Server) handleClipboard(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1024*1024+4096)).Decode(&req); err != nil {
 		http.Error(w, "invalid json body", http.StatusBadRequest)
 		return
+	}
+	if s.disc != nil && req.SenderID != "" {
+		s.disc.TouchPeer(req.SenderID)
 	}
 	if strings.TrimSpace(req.Text) == "" {
 		http.Error(w, "文本内容不能为空", http.StatusBadRequest)
