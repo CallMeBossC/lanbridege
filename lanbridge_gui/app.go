@@ -11,6 +11,7 @@ import (
 	goruntime "runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,6 +22,7 @@ import (
 	"lanbridge/internal/discovery"
 	"lanbridge/internal/notify"
 	"lanbridge/internal/transfer"
+	"lanbridge/internal/tray"
 	"lanbridge/internal/updater"
 	"lanbridge/internal/version"
 )
@@ -88,6 +90,9 @@ type App struct {
 	popupMu          sync.Mutex
 	popupTimer       *time.Timer
 	shuttingDown     bool
+	trayMgr          *tray.Manager
+	forceQuit        atomic.Bool
+	trayHintOnce     sync.Once
 }
 
 // NewApp creates an uninitialized App instance.
@@ -117,6 +122,36 @@ func (a *App) startup(ctx context.Context) {
 	}
 	a.cfgMgr = cfgMgr
 	cfg := cfgMgr.Get()
+
+	a.trayMgr = tray.New(cfg.AutoAccept, tray.Callbacks{
+		OnShowWindow: a.ShowWindow,
+		OnHideWindow: a.HideToTray,
+		OnOpenSaveDir: func() {
+			_ = a.OpenSaveFolder("")
+		},
+		OnRefreshNetwork: func() {
+			res, err := a.RefreshNetwork()
+			if err == nil && a.ctx != nil {
+				runtime.EventsEmit(a.ctx, "network:changed", res.Local)
+				runtime.EventsEmit(a.ctx, "peers:updated", res.Peers)
+			}
+		},
+		OnToggleAutoAccept: func(enabled bool) {
+			if a.cfgMgr == nil {
+				return
+			}
+			cur := a.cfgMgr.Get()
+			cur.AutoAccept = enabled
+			if err := a.SaveConfig(cur); err != nil {
+				return
+			}
+			if a.ctx != nil {
+				runtime.EventsEmit(a.ctx, "config:updated", a.GetConfig())
+			}
+		},
+		OnQuit: a.RequestQuit,
+	})
+	a.trayMgr.Start()
 
 	identity, err := lcrypto.LoadOrCreateIdentity(cfgMgr.Dir(), cfg.DeviceID)
 	if err != nil {
@@ -181,6 +216,7 @@ func (a *App) startup(ctx context.Context) {
 }
 
 func (a *App) shutdown(_ context.Context) {
+	a.forceQuit.Store(true)
 	a.popupMu.Lock()
 	a.shuttingDown = true
 	if a.popupTimer != nil {
@@ -188,6 +224,10 @@ func (a *App) shutdown(_ context.Context) {
 		a.popupTimer = nil
 	}
 	a.popupMu.Unlock()
+
+	if a.trayMgr != nil {
+		a.trayMgr.Stop()
+	}
 
 	if a.wailsNotifyReady && a.ctx != nil {
 		runtime.CleanupNotifications(a.ctx)
@@ -253,6 +293,9 @@ func (a *App) SaveConfig(cfg config.AppConfig) error {
 		if err := a.server.Start(updated.Port); err != nil {
 			return err
 		}
+	}
+	if a.trayMgr != nil {
+		a.trayMgr.SetAutoAccept(updated.AutoAccept)
 	}
 	return nil
 }
@@ -563,9 +606,7 @@ func (a *App) DownloadAndInstallUpdate(assetURL, assetName string) error {
 	})
 
 	time.AfterFunc(400*time.Millisecond, func() {
-		if a.ctx != nil {
-			runtime.Quit(a.ctx)
-		}
+		a.RequestQuit()
 	})
 	return nil
 }
@@ -874,6 +915,58 @@ func (a *App) handleIncomingPopup() {
 		return
 	}
 	a.bringWindowToFront()
+}
+
+// ShowWindow restores and brings the main window to the foreground.
+func (a *App) ShowWindow() {
+	a.bringWindowToFront()
+}
+
+// HideToTray hides the main window while keeping LANBridge running in the tray.
+func (a *App) HideToTray() {
+	a.popupMu.Lock()
+	if a.shuttingDown || a.ctx == nil {
+		a.popupMu.Unlock()
+		return
+	}
+	ctx := a.ctx
+	a.popupMu.Unlock()
+
+	if goruntime.GOOS == "darwin" {
+		runtime.Hide(ctx)
+		return
+	}
+	runtime.WindowHide(ctx)
+}
+
+// RequestQuit bypasses close-to-tray interception and quits the application.
+func (a *App) RequestQuit() {
+	a.forceQuit.Store(true)
+	a.popupMu.Lock()
+	ctx := a.ctx
+	a.popupMu.Unlock()
+	if ctx != nil {
+		runtime.Quit(ctx)
+	}
+}
+
+func (a *App) shouldHideOnClose() bool {
+	return !a.forceQuit.Load() &&
+		a.cfgMgr != nil &&
+		a.cfgMgr.Get().CloseToTray &&
+		a.trayMgr != nil &&
+		a.trayMgr.Available()
+}
+
+func (a *App) beforeClose(_ context.Context) bool {
+	if a.shouldHideOnClose() {
+		a.HideToTray()
+		a.trayHintOnce.Do(func() {
+			a.sendSystemNotification("LANBridge 已最小化到系统托盘", "程序仍在后台运行以接收文件与剪贴板，可在系统托盘中打开或退出")
+		})
+		return true
+	}
+	return false
 }
 
 func (a *App) bringWindowToFront() {

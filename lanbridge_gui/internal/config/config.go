@@ -22,16 +22,17 @@ const (
 
 // AppConfig holds all persistent application settings.
 type AppConfig struct {
-	DeviceID       string `json:"device_id"`
-	DeviceName     string `json:"device_name"`
-	Port           int    `json:"port"`
+	DeviceID          string `json:"device_id"`
+	DeviceName        string `json:"device_name"`
+	Port              int    `json:"port"`
 	SaveDir           string `json:"save_dir"`
 	AutoAccept        bool   `json:"auto_accept"`
 	AutoPopup         bool   `json:"auto_popup"`
+	CloseToTray       bool   `json:"close_to_tray"`
 	AutoSyncClipboard bool   `json:"auto_sync_clipboard"`
 	SpeedLimitMB      int    `json:"speed_limit_mb"`
-	PreferredIface string `json:"preferred_iface"`
-	GroupID        string `json:"group_id"`
+	PreferredIface    string `json:"preferred_iface"`
+	GroupID           string `json:"group_id"`
 }
 
 const joinCodeAlphabet = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
@@ -199,6 +200,10 @@ func (m *Manager) loadOrCreate() error {
 					cfg.AutoPopup = true
 					changed = true
 				}
+				if _, exists := raw["close_to_tray"]; !exists {
+					cfg.CloseToTray = true
+					changed = true
+				}
 			}
 			if cfg.DeviceID == "" {
 				cfg.DeviceID = uuid.NewString()
@@ -240,6 +245,7 @@ func (m *Manager) loadOrCreate() error {
 		SaveDir:        DefaultSaveDir(),
 		AutoAccept:     false,
 		AutoPopup:      true,
+		CloseToTray:    true,
 		SpeedLimitMB:   0,
 		PreferredIface: "",
 	}

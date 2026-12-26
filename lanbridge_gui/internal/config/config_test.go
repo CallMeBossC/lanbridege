@@ -130,3 +130,53 @@ func TestAutoPopupDefaultAndMigration(t *testing.T) {
 		t.Fatalf("expected persisted AutoPopup=false, got true")
 	}
 }
+
+func TestCloseToTrayDefaultAndMigration(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	// Newly initialized config defaults CloseToTray to true.
+	newDir := t.TempDir()
+	mgr, err := NewManagerInDir(newDir)
+	if err != nil {
+		t.Fatalf("NewManagerInDir failed: %v", err)
+	}
+	if !mgr.Get().CloseToTray {
+		t.Fatalf("expected new config CloseToTray=true, got false")
+	}
+
+	// Legacy config lacking "close_to_tray" migrates to CloseToTray=true.
+	legacyDir := t.TempDir()
+	legacyJSON := `{
+  "device_id": "legacy-id",
+  "device_name": "Legacy-PC",
+  "port": 53317,
+  "save_dir": "` + filepath.ToSlash(t.TempDir()) + `",
+  "auto_accept": false,
+  "auto_popup": true,
+  "speed_limit_mb": 0
+}`
+	if err := os.WriteFile(filepath.Join(legacyDir, ConfigFileName), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy config failed: %v", err)
+	}
+	legacyMgr, err := NewManagerInDir(legacyDir)
+	if err != nil {
+		t.Fatalf("NewManagerInDir(legacy) failed: %v", err)
+	}
+	if !legacyMgr.Get().CloseToTray {
+		t.Fatalf("expected migrated legacy config CloseToTray=true, got false")
+	}
+
+	// Explicit CloseToTray=false persists across reload.
+	cfg := legacyMgr.Get()
+	cfg.CloseToTray = false
+	if err := legacyMgr.Save(cfg); err != nil {
+		t.Fatalf("Save(CloseToTray=false) failed: %v", err)
+	}
+	reloaded, err := NewManagerInDir(legacyDir)
+	if err != nil {
+		t.Fatalf("reload legacyMgr failed: %v", err)
+	}
+	if reloaded.Get().CloseToTray {
+		t.Fatalf("expected persisted CloseToTray=false, got true")
+	}
+}

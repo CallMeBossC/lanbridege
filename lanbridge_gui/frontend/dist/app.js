@@ -86,7 +86,9 @@
     cfgIface: document.getElementById("cfg-iface"),
     cfgAutoAccept: document.getElementById("cfg-auto-accept"),
     cfgAutoPopup: document.getElementById("cfg-auto-popup"),
+    cfgCloseToTray: document.getElementById("cfg-close-to-tray"),
     cfgAutoSyncClipboard: document.getElementById("cfg-auto-sync-clipboard"),
+    btnSettingsClose: document.getElementById("btn-settings-close"),
     appVersionBtn: document.getElementById("app-version"),
     cfgCurrentVersion: document.getElementById("cfg-current-version"),
     btnCheckUpdate: document.getElementById("btn-check-update"),
@@ -1065,6 +1067,9 @@
       if (els.cfgAutoPopup) {
         els.cfgAutoPopup.checked = cfg.auto_popup !== false;
       }
+      if (els.cfgCloseToTray) {
+        els.cfgCloseToTray.checked = cfg.close_to_tray !== false;
+      }
       if (els.cfgAutoSyncClipboard) {
         els.cfgAutoSyncClipboard.checked = Boolean(cfg.auto_sync_clipboard);
       }
@@ -1078,6 +1083,10 @@
       }
       els.cfgIface.value = cfg.preferred_iface || "";
       els.modalSettings.classList.remove("hidden");
+      const settingsBody = els.modalSettings.querySelector(".modal-body");
+      if (settingsBody) {
+        settingsBody.scrollTop = 0;
+      }
     } catch (e) {
       showToast("读取配置失败: " + e, "error");
     }
@@ -1086,6 +1095,7 @@
   document.getElementById("btn-settings").addEventListener("click", openSettingsModal);
   els.appVersionBtn?.addEventListener("click", async () => {
     await openSettingsModal();
+    els.btnCheckUpdate?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     checkForUpdateUI();
   });
 
@@ -1233,8 +1243,31 @@
     }
   });
 
-  document.getElementById("btn-settings-cancel").addEventListener("click", () => {
+  function closeSettingsModal() {
+    if (state.isUpdating) return;
     els.modalSettings.classList.add("hidden");
+  }
+
+  document.getElementById("btn-settings-cancel").addEventListener("click", closeSettingsModal);
+  els.btnSettingsClose?.addEventListener("click", closeSettingsModal);
+  els.modalSettings?.addEventListener("click", (e) => {
+    if (e.target === els.modalSettings) {
+      closeSettingsModal();
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (els.modalAlert && !els.modalAlert.classList.contains("hidden")) {
+      els.modalAlert.classList.add("hidden");
+      return;
+    }
+    if (els.modalManual && !els.modalManual.classList.contains("hidden")) {
+      els.modalManual.classList.add("hidden");
+      return;
+    }
+    if (els.modalSettings && !els.modalSettings.classList.contains("hidden")) {
+      closeSettingsModal();
+    }
   });
 
   document.getElementById("btn-settings-save").addEventListener("click", async () => {
@@ -1248,6 +1281,7 @@
         preferred_iface: els.cfgIface.value,
         auto_accept: els.cfgAutoAccept.checked,
         auto_popup: Boolean(els.cfgAutoPopup?.checked),
+        close_to_tray: Boolean(els.cfgCloseToTray?.checked),
         auto_sync_clipboard: Boolean(els.cfgAutoSyncClipboard?.checked),
       };
       await app.SaveConfig(updated);
@@ -1413,6 +1447,17 @@
     rt.EventsOn("transfer:error", (ev) => {
       if (!ev || !ev.message) return;
       showToast(ev.message, "error");
+    });
+
+    rt.EventsOn("config:updated", (cfg) => {
+      if (!cfg) return;
+      if (!els.modalSettings.classList.contains("hidden")) {
+        els.cfgAutoAccept.checked = Boolean(cfg.auto_accept);
+        if (els.cfgCloseToTray) {
+          els.cfgCloseToTray.checked = cfg.close_to_tray !== false;
+        }
+      }
+      showToast(cfg.auto_accept ? "已开启自动接收文件" : "已关闭自动接收文件", "info");
     });
 
     rt.EventsOn("invite:expired", () => {

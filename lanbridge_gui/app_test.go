@@ -9,6 +9,7 @@ import (
 
 	"lanbridge/internal/config"
 	"lanbridge/internal/transfer"
+	"lanbridge/internal/tray"
 )
 
 func TestFormatNotifyTime(t *testing.T) {
@@ -137,4 +138,61 @@ func TestPopupGuards(t *testing.T) {
 	}
 	a2 := &App{cfgMgr: cfgMgr}
 	a2.handleIncomingPopup()
+}
+
+func TestBeforeCloseAndQuitGuards(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfgMgr, err := config.NewManagerInDir(filepath.Join(t.TempDir(), "cfg"))
+	if err != nil {
+		t.Fatalf("NewManagerInDir failed: %v", err)
+	}
+	cfg := cfgMgr.Get()
+	cfg.SaveDir = t.TempDir()
+	cfg.CloseToTray = true
+	if err := cfgMgr.Save(cfg); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	// Without an active tray manager, closing must NOT hide into nowhere.
+	a := &App{cfgMgr: cfgMgr}
+	if a.shouldHideOnClose() {
+		t.Fatal("expected shouldHideOnClose=false when trayMgr is nil")
+	}
+	if a.beforeClose(nil) {
+		t.Fatal("expected beforeClose=false when trayMgr is nil")
+	}
+
+	// With CloseToTray=true and tray not started (Available=false), must allow close.
+	a.trayMgr = tray.New(false, tray.Callbacks{})
+	if a.shouldHideOnClose() {
+		t.Fatal("expected shouldHideOnClose=false when tray is unavailable")
+	}
+	if a.beforeClose(nil) {
+		t.Fatal("expected beforeClose=false when tray is unavailable")
+	}
+
+	// With CloseToTray=false, must allow close even if forceQuit is false.
+	cfg.CloseToTray = false
+	if err := cfgMgr.Save(cfg); err != nil {
+		t.Fatalf("Save(CloseToTray=false) failed: %v", err)
+	}
+	if a.shouldHideOnClose() {
+		t.Fatal("expected shouldHideOnClose=false when CloseToTray=false")
+	}
+	if a.beforeClose(nil) {
+		t.Fatal("expected beforeClose=false when CloseToTray=false")
+	}
+
+	// With forceQuit=true, must allow close even when CloseToTray=true.
+	cfg.CloseToTray = true
+	if err := cfgMgr.Save(cfg); err != nil {
+		t.Fatalf("Save(CloseToTray=true) failed: %v", err)
+	}
+	a.forceQuit.Store(true)
+	if a.shouldHideOnClose() {
+		t.Fatal("expected shouldHideOnClose=false when forceQuit=true")
+	}
+	if a.beforeClose(nil) {
+		t.Fatal("expected beforeClose=false when forceQuit=true")
+	}
 }

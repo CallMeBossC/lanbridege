@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 )
 
 // ApplyUpdate atomically replaces the running Linux binary and relaunches it.
@@ -47,7 +48,18 @@ func ApplyUpdate(downloadedPath string) error {
 	}
 	_ = os.RemoveAll(filepath.Dir(downloadedPath))
 
-	cmd := exec.Command(exePath)
+	// Wait for the current process to exit before relaunching so SingleInstanceLock
+	// does not block the updated binary.
+	script := `pid="$1"
+exe="$2"
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do
+  sleep 0.2
+  i=$((i+1))
+done
+exec "$exe"
+`
+	cmd := exec.Command("/bin/sh", "-c", script, "lanbridge-updater", strconv.Itoa(os.Getpid()), exePath)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("重启新版本失败: %w", err)
 	}

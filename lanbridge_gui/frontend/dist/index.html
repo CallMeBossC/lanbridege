@@ -61,7 +61,7 @@
       <div class="sidebar-footer">
         <button id="btn-manual-ip" class="btn btn-secondary btn-block">手动连接 IP</button>
         <button id="btn-settings" class="btn btn-ghost btn-block">设置</button>
-        <button id="app-version" class="app-version-btn" type="button" title="点击检查更新">v1.0.4</button>
+        <button id="app-version" class="app-version-btn" type="button" title="点击检查更新">v1.0.5</button>
       </div>
     </aside>
 
@@ -195,22 +195,82 @@
 
   <!-- 设置弹窗 -->
   <div id="modal-settings" class="modal-backdrop hidden">
-    <div class="modal-card">
+    <div class="modal-card modal-settings">
       <div class="modal-header">
         <h3>应用设置</h3>
+        <button id="btn-settings-close" type="button" class="icon-btn modal-close-btn" title="关闭" aria-label="关闭设置">✕</button>
       </div>
       <div class="modal-body settings-form">
-        <div class="field">
-          <label class="field-label" for="cfg-device-name">本机设备名称</label>
-          <input id="cfg-device-name" class="input" type="text" />
-        </div>
-        <div class="field">
-          <div class="group-status-row">
-            <label class="field-label">我的设备分组</label>
-            <button id="btn-leave-group" type="button" class="btn btn-text hidden">退出分组</button>
+        <div class="settings-section">
+          <div class="settings-section-title">基础设置</div>
+          <div class="settings-grid">
+            <div class="field">
+              <label class="field-label" for="cfg-device-name">本机设备名称</label>
+              <input id="cfg-device-name" class="input" type="text" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="cfg-speed-limit">发送限速上限 (MB/s，0 不限速)</label>
+              <input id="cfg-speed-limit" class="input" type="number" min="0" step="1" />
+            </div>
           </div>
-          <div id="cfg-group-status" class="group-status-pill">当前未加入分组</div>
-          <button id="btn-create-invite" type="button" class="btn btn-secondary">生成加入口令（10 分钟有效）</button>
+          <div class="settings-grid settings-grid-wide">
+            <div class="field">
+              <label class="field-label" for="cfg-save-dir">默认保存目录</label>
+              <div class="input-group">
+                <input id="cfg-save-dir" class="input" type="text" readonly />
+                <button id="btn-browse-savedir" type="button" class="btn btn-secondary">浏览</button>
+              </div>
+            </div>
+            <div class="field">
+              <label class="field-label" for="cfg-iface">绑定物理网卡</label>
+              <select id="cfg-iface" class="input">
+                <option value="">自动筛选物理网卡</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-section-title">传输与窗口行为</div>
+          <div class="switch-list">
+            <div class="switch-item">
+              <div class="field-switch">
+                <label class="field-label" for="cfg-close-to-tray">关闭窗口时最小化到系统托盘</label>
+                <input id="cfg-close-to-tray" type="checkbox" />
+              </div>
+              <div class="field-hint">关闭主窗口后程序在系统托盘后台运行，可从托盘重新打开或彻底退出</div>
+            </div>
+            <div class="switch-item">
+              <div class="field-switch">
+                <label class="field-label" for="cfg-auto-accept">自动接收（免弹窗确认）</label>
+                <input id="cfg-auto-accept" type="checkbox" />
+              </div>
+            </div>
+            <div class="switch-item">
+              <div class="field-switch">
+                <label class="field-label" for="cfg-auto-popup">收到文件传输时自动弹出窗口</label>
+                <input id="cfg-auto-popup" type="checkbox" />
+              </div>
+            </div>
+            <div class="switch-item">
+              <div class="field-switch">
+                <label class="field-label" for="cfg-auto-sync-clipboard">同分组自动同步系统剪贴板</label>
+                <input id="cfg-auto-sync-clipboard" type="checkbox" />
+              </div>
+              <div class="field-hint">开启后，复制文本会自动同步到「我的分组」其他在线设备；仅同分组发来的内容会自动写入本机剪贴板</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-section-title">我的设备分组</div>
+          <div class="group-action-bar">
+            <div id="cfg-group-status" class="group-status-pill">当前未加入分组</div>
+            <div class="group-action-btns">
+              <button id="btn-leave-group" type="button" class="btn btn-text btn-sm hidden">退出分组</button>
+              <button id="btn-create-invite" type="button" class="btn btn-secondary btn-sm">生成加入口令（10 分钟）</button>
+            </div>
+          </div>
           <div id="invite-code-box" class="invite-box hidden">
             <div class="invite-code-row">
               <span id="invite-code-value" class="invite-code-text">LB-XXXX-XXXX</span>
@@ -224,42 +284,11 @@
           </div>
           <div class="field-hint">分组永久有效且不会撞车；同分组设备自动置顶并标记「我的」，仍可与局域网其他人正常互传</div>
         </div>
-        <div class="field">
-          <label class="field-label" for="cfg-save-dir">默认保存目录</label>
-          <div class="input-group">
-            <input id="cfg-save-dir" class="input" type="text" readonly />
-            <button id="btn-browse-savedir" class="btn btn-secondary">浏览</button>
-          </div>
-        </div>
-        <div class="field">
-          <label class="field-label" for="cfg-speed-limit">发送限速上限 (MB/s，0 表示不限速)</label>
-          <input id="cfg-speed-limit" class="input" type="number" min="0" step="1" />
-        </div>
-        <div class="field">
-          <label class="field-label" for="cfg-iface">绑定物理网卡</label>
-          <select id="cfg-iface" class="input">
-            <option value="">自动筛选物理网卡</option>
-          </select>
-        </div>
-        <div class="field field-switch">
-          <label class="field-label" for="cfg-auto-accept">自动接收（免弹窗确认）</label>
-          <input id="cfg-auto-accept" type="checkbox" />
-        </div>
-        <div class="field field-switch">
-          <label class="field-label" for="cfg-auto-popup">收到文件传输时自动弹出窗口</label>
-          <input id="cfg-auto-popup" type="checkbox" />
-        </div>
-        <div class="field">
-          <div class="field-switch">
-            <label class="field-label" for="cfg-auto-sync-clipboard">同分组自动同步系统剪贴板</label>
-            <input id="cfg-auto-sync-clipboard" type="checkbox" />
-          </div>
-          <div class="field-hint">开启后，复制文本会自动同步到「我的分组」其他在线设备；仅同分组发来的内容会自动写入本机剪贴板</div>
-        </div>
-        <div class="field">
-          <label class="field-label">版本与更新</label>
+
+        <div class="settings-section">
+          <div class="settings-section-title">版本与更新</div>
           <div class="update-row">
-            <span id="cfg-current-version" class="update-cur-ver">当前版本：v1.0.4</span>
+            <span id="cfg-current-version" class="update-cur-ver">当前版本：v1.0.5</span>
             <button id="btn-check-update" type="button" class="btn btn-secondary btn-sm">检查更新</button>
           </div>
           <div id="update-status-text" class="field-hint"></div>
@@ -280,8 +309,8 @@
         </div>
       </div>
       <div class="modal-footer">
-        <button id="btn-settings-cancel" class="btn btn-ghost">取消</button>
-        <button id="btn-settings-save" class="btn btn-primary">保存设置</button>
+        <button id="btn-settings-cancel" type="button" class="btn btn-ghost">取消</button>
+        <button id="btn-settings-save" type="button" class="btn btn-primary">保存设置</button>
       </div>
     </div>
   </div>

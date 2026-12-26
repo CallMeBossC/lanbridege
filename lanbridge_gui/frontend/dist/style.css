@@ -2,6 +2,7 @@
   --bg-app: #f3f5f9;
   --bg-sidebar: rgba(255, 255, 255, 0.78);
   --bg-card: rgba(255, 255, 255, 0.88);
+  --bg-modal: #ffffff;
   --bg-hover: rgba(15, 23, 42, 0.05);
   --bg-input: #ffffff;
   --border: rgba(15, 23, 42, 0.1);
@@ -22,6 +23,7 @@
     --bg-app: #0b1120;
     --bg-sidebar: rgba(17, 24, 39, 0.82);
     --bg-card: rgba(30, 41, 59, 0.8);
+    --bg-modal: #1e293b;
     --bg-hover: rgba(255, 255, 255, 0.06);
     --bg-input: #0f172a;
     --border: rgba(255, 255, 255, 0.1);
@@ -38,6 +40,7 @@
   --bg-app: #0b1120;
   --bg-sidebar: rgba(17, 24, 39, 0.82);
   --bg-card: rgba(30, 41, 59, 0.8);
+  --bg-modal: #1e293b;
   --bg-hover: rgba(255, 255, 255, 0.06);
   --bg-input: #0f172a;
   --border: rgba(255, 255, 255, 0.1);
@@ -701,6 +704,8 @@ html, body {
 .modal-backdrop {
   position: fixed;
   inset: 0;
+  padding: 16px;
+  overflow: hidden;
   background: rgba(0, 0, 0, 0.45);
   backdrop-filter: blur(4px);
   display: flex;
@@ -711,19 +716,35 @@ html, body {
 
 .modal-card {
   width: 440px;
-  max-width: 92vw;
-  background: var(--bg-card);
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  background: var(--bg-modal);
   border: 1px solid var(--border);
   border-radius: 14px;
   box-shadow: var(--shadow);
-  padding: 18px;
+  padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 0;
+  overflow: hidden;
+}
+
+.modal-card.modal-settings {
+  width: min(620px, calc(100vw - 32px));
 }
 
 .modal-sm {
   width: 360px;
+}
+
+.modal-header {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 18px 12px;
+  border-bottom: 1px solid var(--border);
 }
 
 .modal-header h3 {
@@ -731,16 +752,105 @@ html, body {
   font-weight: 600;
 }
 
+.modal-close-btn {
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
 .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px 18px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
+}
+
+.modal-body::-webkit-scrollbar {
+  width: 6px;
+}
+
+.modal-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.modal-body::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.45);
+  border-radius: 999px;
+}
+
+.modal-body::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.7);
 }
 
 .modal-footer {
+  flex-shrink: 0;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border);
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-hover);
+}
+
+.settings-section-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-main);
+  letter-spacing: 0.2px;
+}
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.settings-grid-wide {
+  grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+}
+
+.switch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.switch-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.switch-item + .switch-item {
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.group-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.group-action-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .info-row {
@@ -1298,4 +1408,42 @@ html, body {
 @keyframes fadeIn {
   from { opacity: 0; transform: translateY(-6px); }
   to { opacity: 1; transform: translateY(0); }
+}
+
+/* 响应式弹窗与窄/矮窗口适配 */
+@media (max-width: 640px) {
+  .settings-grid,
+  .settings-grid-wide {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-height: 620px) {
+  .modal-backdrop {
+    padding: 10px;
+  }
+
+  .modal-card {
+    max-width: calc(100vw - 20px);
+    max-height: calc(100vh - 20px);
+  }
+
+  .modal-card.modal-settings {
+    width: min(620px, calc(100vw - 20px));
+  }
+
+  .modal-header,
+  .modal-footer {
+    padding: 10px 16px;
+  }
+
+  .modal-body {
+    padding: 10px 16px;
+    gap: 8px;
+  }
+
+  .settings-section {
+    padding: 10px;
+    gap: 8px;
+  }
 }
